@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="format-detection" content="telephone=no">
+  <title>악보 추출 프로그램</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar no-print">
+    <div class="brand">SCORE EXTRACTOR</div>
+    <div class="step-label" id="stepLabel">1 / 4</div>
+  </header>
+
+  <main>
+    <nav class="steps no-print">
+      <button class="step active" data-page="1">1. 영상 불러오기</button>
+      <button class="step" data-page="2">2. 영역 지정</button>
+      <button class="step" data-page="3">3. 자동 추출</button>
+      <button class="step" data-page="4">4. 완성 및 PDF</button>
+    </nav>
+
+    <!-- 화면 1 -->
+    <section class="page active" id="page1">
+      <h1>영상을 불러와 주세요</h1>
+      <p class="description">분석할 영상 파일을 업로드하면 됩니다.</p>
+
+      <label class="upload-box" for="videoFile">
+        <span class="upload-icon">＋</span>
+        <strong>영상 파일 선택</strong>
+        <span>MP4, MOV 등 영상 파일</span>
+      </label>
+      <input type="file" id="videoFile" accept="video/*" hidden>
+
+      <div id="fileInfo" class="file-info">
+        아직 업로드된 영상이 없습니다.
+      </div>
+
+      <div class="button-row">
+        <button class="primary" id="toPage2" disabled>다음 단계</button>
+      </div>
+    </section>
+
+    <!-- 화면 2 -->
+    <section class="page" id="page2">
+      <h1>악보 영역 지정</h1>
+      <p class="description">
+        영상에서 악보가 나타나는 부분을 사각형으로 지정해 주세요.
+      </p>
+
+      <div class="video-area">
+        <div id="videoStage" class="video-stage">
+          <video id="videoPlayer" controls playsinline preload="metadata"></video>
+          <div id="selectionOverlay">
+            <div id="selectionBox">
+              <div class="resize-handle"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="help-text">
+        사각형 안쪽을 드래그하면 위치를 이동할 수 있고,
+        오른쪽 아래 점을 드래그하면 크기를 바꿀 수 있습니다.
+        사각형 바깥 영상 영역에서는 재생 바를 조작할 수 있습니다.
+      </div>
+
+      <div class="button-row">
+        <button class="secondary" data-back="1">이전</button>
+        <button class="primary" id="toPage3">다음 단계</button>
+      </div>
+    </section>
+
+    <!-- 화면 3 -->
+    <section class="page" id="page3">
+      <h1>자동 악보 추출</h1>
+      <p class="description">
+        영상 화면을 분석해 변화가 감지되고 안정된 장면을 자동으로 추출합니다.
+      </p>
+
+      <div class="settings-card">
+        <div class="setting-row">
+          <label for="startTime">분석 시작 시간 (초)</label>
+          <input type="number" id="startTime" min="0" value="0" step="0.5">
+        </div>
+        <div class="setting-row">
+          <label for="endTime">분석 종료 시간 (초)</label>
+          <input type="number" id="endTime" min="0" value="0" step="0.5">
+        </div>
+        <p class="small-note">
+          종료 시간을 0으로 두면 영상 끝까지 분석합니다.
+          분석 간격은 코드가 내부적으로 처리합니다.
+        </p>
+      </div>
+
+      <div class="progress-card">
+        <div class="progress-top">
+          <strong id="analysisStatus">분석 대기 중</strong>
+          <span id="progressPercent">0%</span>
+        </div>
+        <div class="progress-track">
+          <div id="progressBar"></div>
+        </div>
+        <p id="analysisDetail">영상을 업로드하고 영역을 지정해 주세요.</p>
+      </div>
+
+      <div class="button-row">
+        <button class="secondary" data-back="2">이전</button>
+        <button class="primary" id="startAnalysis">자동 추출 시작</button>
+        <button class="danger" id="stopAnalysis" disabled>중지</button>
+      </div>
+
+      <div class="result-header">
+        <h2>추출된 악보 이미지</h2>
+        <span id="imageCount">0장</span>
+      </div>
+      <div id="imageList" class="image-grid"></div>
+
+      <div class="button-row">
+        <button class="secondary" id="addImages">이미지 직접 추가</button>
+        <input type="file" id="extraImages" accept="image/*" multiple hidden>
+        <button class="primary" id="toPage4">완성 단계로</button>
+      </div>
+    </section>
+
+    <!-- 화면 4 -->
+    <section class="page" id="page4">
+      <h1>완성 및 PDF</h1>
+      <p class="description">
+        추출한 이미지의 중복 부분을 제거해 한 줄씩 이어 붙이고,
+        한 줄 4마디 · 한 페이지 4줄로 A4 세로 악보를 만듭니다.
+      </p>
+
+      <div class="pdf-info">
+        <strong>A4 세로 악보</strong>
+        <span>이미지 연결 → 오선(줄) 자동 검출 → 4마디씩 분할 → 페이지당 4줄 배치</span>
+        <span>신뢰도가 낮은 줄은 잘라내지 않고 그대로 두어 음표가 잘리지 않게 합니다.</span>
+      </div>
+
+      <div class="stitch-card">
+        <strong>악보 재구성</strong>
+        <p id="stitchStatus">아직 연결 분석을 실행하지 않았습니다.</p>
+        <button class="primary" id="stitchButton">
+          중복 제거 및 악보 연결
+        </button>
+      </div>
+
+      <div class="layout-card">
+        <strong class="card-title">페이지 배치 설정</strong>
+        <div class="layout-grid">
+          <label class="field">
+            <span>곡 제목 (선택)</span>
+            <input type="text" id="scoreTitle" maxlength="60" placeholder="예: 환희의 송가" autocomplete="off">
+          </label>
+          <label class="field">
+            <span>한 페이지 줄 수</span>
+            <select id="linesPerPage">
+              <option value="3">3줄</option>
+              <option value="4" selected>4줄 (기본)</option>
+              <option value="5">5줄</option>
+              <option value="6">6줄</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>배치 방식</span>
+            <select id="layoutMode">
+              <option value="detect" selected>줄 자동 검출 + 4마디 분할</option>
+              <option value="strip">원본 이어 붙인 이미지 그대로</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>검출 민감도 <b id="sensitivityValue">50</b></span>
+            <input type="range" id="sensitivity" min="1" max="99" value="50" step="1">
+          </label>
+        </div>
+        <label class="check-row">
+          <input type="checkbox" id="autoSplit" checked>
+          <span>한 줄에 5마디 이상이면 4마디씩 잘라 나누기</span>
+        </label>
+        <div class="re-detect-row">
+          <button class="secondary" id="redetectButton">줄 검출 다시 실행</button>
+          <span class="small-note">
+            결과가 이상하면 민감도를 바꾼 뒤 다시 검출해 보세요.
+          </span>
+        </div>
+      </div>
+
+      <div class="detect-card">
+        <div class="detect-head">
+          <strong>자동 검출 결과</strong>
+          <span id="detectBadge" class="badge">대기</span>
+        </div>
+        <p id="detectSummary" class="small-note">아직 줄 검출을 실행하지 않았습니다.</p>
+        <div id="lineList" class="line-chips"></div>
+      </div>
+
+      <div id="pdfPreview" class="pdf-preview"></div>
+
+      <div class="button-row no-print">
+        <button class="secondary" data-back="3">이전</button>
+        <button class="primary" id="makePDF">PDF 저장 / 인쇄</button>
+      </div>
+    </section>
+  </main>
+
+  <footer class="no-print">
+    SCORE EXTRACTOR · 개인용 악보 추출 도구
+  </footer>
+
+  <script src="script.js"></script>
+</body>
+</html>
