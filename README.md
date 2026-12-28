@@ -108,3 +108,11 @@
 - iOS/iPadOS Safari 15 이상(또는 Chrome, Edge, Firefox 최신 버전)
 - 포인터(Pointer) 이벤트와 `aspect-ratio` CSS를 지원하는 브라우저
 - 영상 코덱은 브라우저가 재생할 수 있는 형식이어야 합니다. (아이패드에서 촬영한 MOV는 Safari에서 잘 재생됩니다.)
+
+## 제작자 / Author
+
+- **Dongyoon Kim** — 제작 및 개발
+- GitHub 저장소: <https://github.com/dongyoon132/score-extractor>
+- 실행 중인 웹앱: <https://dongyoon132.github.io/score-extractor/>
+
+© 2026 Dongyoon Kim · Score Extractor

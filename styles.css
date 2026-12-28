@@ -1,3 +1,5 @@
+/* Score Extractor — Created by Dongyoon Kim (2026) */
+
 * {
   box-sizing: border-box;
 }
@@ -30,9 +32,46 @@ body {
   letter-spacing: 1.2px;
 }
 
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+
+.creator-credit {
+  color: #8f9099;
+  font-size: 11px;
+  letter-spacing: 0.2px;
+  text-decoration: none;
+  white-space: nowrap;
+  padding: 5px 10px;
+  border: 1px solid #2e3039;
+  border-radius: 999px;
+  background: #1c1d23;
+  transition: color 0.15s, border-color 0.15s;
+}
+
+.creator-credit strong {
+  color: #cfd0d8;
+  font-weight: 600;
+}
+
+.creator-credit:hover,
+.creator-credit:focus-visible {
+  color: #d7d8df;
+  border-color: #3d4a44;
+}
+
+.creator-credit:hover strong,
+.creator-credit:focus-visible strong {
+  color: #55e0a1;
+}
+
 .step-label {
   color: #aaa;
   font-size: 13px;
+  white-space: nowrap;
 }
 
 main {
@@ -639,10 +678,28 @@ button:disabled {
 
 footer {
   padding: 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 12px;
   text-align: center;
   color: #666;
   font-size: 11px;
   border-top: 1px solid #292a30;
+}
+
+.footer-link {
+  color: #8f9099;
+  text-decoration: none;
+  border-bottom: 1px solid transparent;
+  transition: color 0.15s, border-color 0.15s;
+}
+
+.footer-link:hover,
+.footer-link:focus-visible {
+  color: #55e0a1;
+  border-bottom-color: #2f6d52;
 }
 
 @media (max-width: 560px) {
@@ -665,6 +722,19 @@ footer {
 
   .layout-grid {
     grid-template-columns: 1fr;
+  }
+
+  .topbar {
+    padding: 0 14px;
+  }
+
+  .topbar-right {
+    gap: 10px;
+  }
+
+  .creator-credit {
+    font-size: 10px;
+    padding: 4px 8px;
   }
 }
 
@@ -689,6 +759,8 @@ footer {
   .no-print,
   .topbar,
   .steps,
+  .creator-credit,
+  .footer-link,
   footer,
   main > .page:not(#page4),
   #page4 > *:not(#pdfPreview) {

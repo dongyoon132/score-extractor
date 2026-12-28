@@ -1,4 +1,5 @@
 "use strict";
+/* Score Extractor — Created by Dongyoon Kim (2026) | https://github.com/dongyoon132/score-extractor */
 
 /* =====================================================================
    1. 요소 참조 및 상태
@@ -3345,3 +3346,5 @@ window.addEventListener("afterprint", () => {
 sensitivityValue.textContent = sensitivityInput.value;
 updateSelectionBox();
 goToPage(1);
+
+console.info("Score Extractor · Created by Dongyoon Kim");

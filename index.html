@@ -1,16 +1,23 @@
 <!DOCTYPE html>
+<!-- Score Extractor | Created by Dongyoon Kim (2026) | https://github.com/dongyoon132/score-extractor -->
 <html lang="ko">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="format-detection" content="telephone=no">
-  <title>악보 추출 프로그램</title>
+  <meta name="author" content="Dongyoon Kim">
+  <meta name="description" content="영상 속 악보와 기타 TAB을 자동으로 추출해 A4 PDF로 정리해 주는 웹앱 — Created by Dongyoon Kim">
+  <meta property="og:title" content="악보 추출 프로그램 · Score Extractor by Dongyoon Kim">
+  <title>악보 추출 프로그램 — by Dongyoon Kim</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <header class="topbar no-print">
     <div class="brand">SCORE EXTRACTOR</div>
-    <div class="step-label" id="stepLabel">1 / 4</div>
+    <div class="topbar-right">
+      <a class="creator-credit" href="https://github.com/dongyoon132" target="_blank" rel="noopener noreferrer">Created by <strong>Dongyoon Kim</strong></a>
+      <div class="step-label" id="stepLabel">1 / 4</div>
+    </div>
   </header>
 
   <main>
@@ -211,7 +218,8 @@
   </main>
 
   <footer class="no-print">
-    SCORE EXTRACTOR · 개인용 악보 추출 도구
+    <span>© 2026 Dongyoon Kim · Score Extractor</span>
+    <a class="footer-link" href="https://github.com/dongyoon132/score-extractor" target="_blank" rel="noopener noreferrer">GitHub</a>
   </footer>
 
   <script src="script.js"></script>
