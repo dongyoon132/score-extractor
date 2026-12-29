@@ -1567,33 +1567,43 @@ const MEASURE_MAX_WIDTH = 2600;
 const MEASURE_SIG_W = 112;
 const MEASURE_SIG_H = 36;
 const MEASURE_FINE_W = 224;
-const MEASURE_FINE_H = 72;
+// 세로 격자도 144칸(약 2px)으로 촘촘하게: 작은 프렛 숫자 하나(2↔3, 0↔8)의 차이까지
+// 노이즈와 구분하려면 세로 방향 해상도가 필요하다 (72칸이면 글자가 뭉개졌다).
+const MEASURE_FINE_H = 144;
 const MEASURE_FINE_BLOCK = 4;
 const MEASURE_DUPLICATE_THRESHOLD = 0.85;
 const MEASURE_BLANK_ENERGY = 0.35;
 
-// 마디 동일 판정: 상관도만 보지 않고 잉크 픽셀 차이·국소 구조 일치를 함께 본다.
-// 숫자 하나(2↔3 등)만 다른 마디는 국소 차이 집중도(ratio)에서 걸러진다.
-// 임계값은 실제 캡처(축소·JPEG·미세 흔들림)로 인한 같은 마디 간 잡음(합성 21프레임 실측:
-// NCC≥0.89, L1≤0.19, ratio≤18)을 통과시키고, 다른 마디(NCC≤0.80, L1≥0.21)는 막도록 잡았다.
+// 마디 동일 판정: 실제 영상 캡처의 미세 흔들림(마디선 1~3px 검출 오차, 폭 ±4~8% 변동,
+// H.264/JPEG 압축 잡음, 커서·하이라이트 잔상)을 견디도록
+//  ① 마디 폭·오선 간격을 표준 좌표로 정규화 → ② 미세 격자로 대략 정렬(±4×±2칸)
+//  → ③ 표준 해상도(1px)에서 정수·0.5px 단위 미세 정렬 → ④ 8×8px 블록별 잉크 차이.
+// 잡음은 어디에나 넓게 퍼지고(비율 작음), 진짜 다른 숫자·코드는 한곳에 뚜렷하게 몰린다(strongCount·maxBlock 큼).
 const MEASURE_MATCH_DEFAULTS = {
-  nccThreshold: 0.85,
-  l1Max: 0.20,
-  maxBlockMax: 0.90,
-  ratioMax: 22,
-  widthTolerance: 0.025,
-  widthToleranceMin: 5,
-  blankEnergy: 0.35,
-  blankL1Max: 0.05,
-  blankBlockMax: 0.20
+  floor: 0.07,          // 잉크 밝기에서 빼는 바닥값 (미세 잡음·옅은 잔상 무시)
+  diffTol: 0.10,        // 셀 차이에서 빼는 허용 오차 (압축 잡음·보간 오차 흡수)
+  widthTolerance: 0.08, // 검출된 마디 폭 허용 오차 (±8%)
+  l1Max: 0.09,          // 전체 잉크 차이 비율 상한
+  maxBlockMax: 0.36,    // 가장 많이 다른 블록의 상대 차이 상한
+  ratioMax: 40,         // maxBlock / mean 상한 (국소 차이 집중도)
+  ratioFloor: 0.006,    // ratio 계산 시 mean 최솟값 (평균이 0에 가까울 때 과대 방지)
+  strongMax: 4,         // 아주 뚜렷한 차이(|Δ|>0.55) 픽셀 수 상한
+  strongDelta: 0.55,
+  alignCoarseX: 4,      // 미세 격자 정렬 탐색 범위 (가로 ±4칸)
+  alignCoarseY: 2,      // 세로 ±2칸
+  alignPx: 3,           // 1px 해상도 미세 정렬 탐색 범위 (±3px)
+  edgeMargin: 4         // 마디 좌우 끝 잘림(마디선 위치 흔들림)을 피해 비교에서 빼는 픽셀 수
 };
 
 // 사용자가 고를 수 있는 판정 강도 (기본: 표준 · 반복 마디 보존)
 const MEASURE_MATCH_PRESETS = {
-  safe: { nccThreshold: 0.85, l1Max: 0.20, maxBlockMax: 0.90, ratioMax: 22 },
-  strict: { nccThreshold: 0.90, l1Max: 0.14, maxBlockMax: 0.75, ratioMax: 12 },
-  loose: { nccThreshold: 0.80, l1Max: 0.24, maxBlockMax: 0.95, ratioMax: 30 }
+  safe: { l1Max: 0.09, maxBlockMax: 0.36, ratioMax: 40, strongMax: 4 },
+  strict: { l1Max: 0.055, maxBlockMax: 0.26, ratioMax: 28, strongMax: 1 },
+  loose: { l1Max: 0.13, maxBlockMax: 0.40, ratioMax: 55, strongMax: 10 }
 };
+
+// 겹침(fuzzy) 판정에서 '노이즈 한 마디'에게 허용하는 완화 기준의 상한
+const MEASURE_RELAXED_CAPS = { l1Max: 0.16, maxBlockMax: 0.40, ratioMax: 55, strongMax: 10 };
 
 function detectClamp(value, lo, hi) {
   return Math.max(lo, Math.min(hi, value));
@@ -2638,7 +2648,11 @@ function buildCanonicalMeasure(srcWidth, srcHeight, rgba, geom, options) {
     rgba: out,
     tintFraction: inside ? tinted / inside : 0,
     cursorCols,
-    cursorCount: cursorCols.length
+    cursorCount: cursorCols.length,
+    // 원본 검출 좌표(표준 캔버스로 옮기기 전) — 프레임마다 바뀌는 마디선 검출 폭·오선 간격을
+    // 표준 좌표로 되돌려 같은 마디를 같은 크기로 맞춘 비교에 쓴다.
+    sourceWidth: geom.w,
+    sourceSpacing: geom.lineSpacing
   };
 }
 
@@ -2772,67 +2786,156 @@ function measureSimilarity(sigA, sigB) {
   return best ? best.ncc : -1;
 }
 
-/**
- * 고해상도 잉크 격자(224×72)를 작은 블록(4×4)으로 나눠 국소 차이를 비교한다.
- * - maxBlock: 가장 많이 다른 블록의 상대 차이 (숫자 하나가 다르면 그 블록만 크게 튄다)
- * - meanBlock/ratio: 전체 평균 대비 튀는 정도. 프레임 잡음은 넓게 퍼지고,
- *   진짜 다른 내용은 한곳에 집중되므로 ratio가 커진다.
- * - l1: 전체 잉크 차이 비율
- * 재생 커서를 지운 열(cursorCols)은 비교에서 뺐다.
- */
-function measureBlockStats(canonA, canonB, dx, dy) {
-  const fa = canonA.signature.fine;
-  const fb = canonB.signature.fine;
-  const fw = MEASURE_FINE_W;
-  const fh = MEASURE_FINE_H;
-  const block = MEASURE_FINE_BLOCK;
-  const maskA = Array.isArray(canonA.cursorCols) ? canonA.cursorCols : [];
-  const maskB = Array.isArray(canonB.cursorCols) ? canonB.cursorCols : [];
-  const scaleA = (canonA.width || fw) / fw;
-  const scaleB = (canonB.width || fw) / fw;
+// ---------------------------------------------------------------------
+// 정밀 마디 비교 — 실제 영상 캡처의 흔들림·압축 잡음·잔상에 견디는 픽셀 비교
+// ---------------------------------------------------------------------
 
-  const masked = (mask, col, scale) => {
-    for (let i = 0; i < mask.length; i++) {
-      if (col >= (mask[i][0] - 3) / scale && col <= (mask[i][1] + 3) / scale) return true;
-    }
-    return false;
+// 마디 표준 캔버스(rgba)에서 잉크 밝기 배열을 만든다 (0=종이, 1에 가까울수록 진한 잉크).
+// 바닥값(floor)을 빼서 압축 잡음·옅은 잔상은 0으로 만든다. canon 에 캐시.
+function measureInkOf(canon, floor) {
+  const w = canon.width || 0;
+  const h = canon.height || MEASURE_CANON_H;
+  if (canon.__ink && canon.__ink.w === w && canon.__ink.h === h && canon.__ink.floor === floor) {
+    return canon.__ink.arr;
+  }
+  const rgba = canon.rgba;
+  const arr = new Float32Array(w * h);
+  for (let i = 0, p = 0; i < arr.length; i++, p += 4) {
+    const mx = Math.max(rgba[p], rgba[p + 1], rgba[p + 2]);
+    const v = (255 - mx) / 255 - floor;
+    arr[i] = v > 0 ? v : 0;
+  }
+  canon.__ink = { w, h, floor, arr };
+  return arr;
+}
+
+// canonB 의 마디를 canonA 의 표준 캔버스 좌표(폭 wTarget, 높이 MEASURE_CANON_H)로 옮긴 잉크 배열.
+//  - kx: 가로 배율 (표준 캔버스 가운데를 기준으로 B 를 kx 배로 늘리거나 줄임)
+//  - ry: 세로 배율 (오선 위 기준점 TOP_PAD 고정)
+// 두 프레임의 마디선 검출 오차·zoom 차이로 생기는 1% 안팎의 미세한 배율 차이를 맞추는 데 쓴다.
+// 데이터가 없는 곳(화면 밖)은 -1.
+function measureUnifiedInkOf(canon, wTarget, kx, ry, floor) {
+  const key = wTarget + "|" + kx.toFixed(4) + "|" + ry.toFixed(4) + "|" + floor;
+  if (canon.__uni && canon.__uni.key === key) return canon.__uni.arr;
+
+  const wB = canon.width || 0;
+  const hB = canon.height || MEASURE_CANON_H;
+  const rgba = canon.rgba;
+  const out = new Float32Array(wTarget * hB).fill(-1);
+  const yOff = MEASURE_TOP_PAD * (1 - ry);
+  const cx = (wTarget - 1) / 2;
+  const inkAt = (x, y) => {
+    const p = (y * wB + x) * 4;
+    return (255 - Math.max(rgba[p], rgba[p + 1], rgba[p + 2])) / 255;
   };
 
+  for (let y = 0; y < hB; y++) {
+    const yb = y * ry + yOff;
+    if (yb < 0 || yb > hB - 1) continue;
+    const y0 = Math.floor(yb);
+    const y1 = Math.min(hB - 1, y0 + 1);
+    const ty = yb - y0;
+
+    for (let x = 0; x < wTarget; x++) {
+      const xb = (x - cx) * kx + cx;
+      if (xb < 0 || xb > wB - 1) continue;
+      const x0 = Math.floor(xb);
+      const x1 = Math.min(wB - 1, x0 + 1);
+      const tx = xb - x0;
+      const v0 = inkAt(x0, y0) + (inkAt(x1, y0) - inkAt(x0, y0)) * tx;
+      const v1 = inkAt(x0, y1) + (inkAt(x1, y1) - inkAt(x0, y1)) * tx;
+      const v = (v0 + (v1 - v0) * ty) - floor;
+      out[y * wTarget + x] = v > 0 ? v : 0;
+    }
+  }
+
+  canon.__uni = { key, arr: out };
+  return out;
+}
+
+// 재생 커서를 지운 열(또는 커서 잔상이 있던 열)을 표준 좌표에서 표시한다.
+// 양쪽 마디의 것을 합집합으로 빼서, 커서가 지나간 자리의 잔상 때문에 같은 마디가 달라 보이지 않게 한다.
+function measureCursorMaskPx(canon, kx, wTarget) {
+  const mask = new Uint8Array(wTarget);
+  const cols = Array.isArray(canon.cursorCols) ? canon.cursorCols : [];
+  for (let i = 0; i < cols.length; i++) {
+    const a = Math.floor((cols[i][0] - 4) / kx) - 2;
+    const b = Math.ceil((cols[i][1] + 4) / kx) + 2;
+    for (let x = Math.max(0, a); x <= Math.min(wTarget - 1, b); x++) mask[x] = 1;
+  }
+  return mask;
+}
+
+// 정렬된 두 잉크 배열을 8×8px 블록으로 나눠 차이를 계산한다.
+//  - l1: 전체 잉크 대비 차이 비율 (diffTol 이하는 무시)
+//  - maxBlock: 가장 많이 다른 블록의 상대 차이, ratio: maxBlock / mean (국소 차이 집중도)
+//  - strongCount: |Δ| > strongDelta 인 픽셀 수 (진짜 다른 프렛 숫자·코드에서 크게 튄다)
+function measurePixelStats(a, b, w, h, maskA, maskB, dx, dy, opts) {
+  const BL = 8;
+  const tol = opts.diffTol;
+  const strongDelta = opts.strongDelta;
+  const ratioFloor = opts.ratioFloor;
+  const blockMinInk = opts.blockMinInk;
+  const margin = opts.edgeMargin;
+  const x0 = margin;
+  const x1 = w - 1 - margin;
+  const y0 = 1;
+  const y1 = h - 2;
   let maxBlock = 0;
   let sumD = 0;
   let blocks = 0;
   let sumAbs = 0;
   let sumMax = 0;
+  let strongCount = 0;
 
-  for (let by = 0; by < fh; by += block) {
-    for (let bx = 0; bx < fw; bx += block) {
+  for (let by = y0; by < y1; by += BL) {
+    const byEnd = Math.min(y1, by + BL);
+    for (let bx = x0; bx < x1; bx += BL) {
+      const bxEnd = Math.min(x1, bx + BL);
       let sa = 0;
       let sm = 0;
-      let n = 0;
 
-      for (let y = by; y < by + block && y < fh; y++) {
-        const yy = y + dy;
-        if (yy < 0 || yy >= fh) continue;
+      for (let y = by; y < byEnd; y++) {
+        const sy = y + dy;
+        const iy = Math.floor(sy);
+        const fy = sy - iy;
+        if (iy < 0 || iy + 1 >= h) continue;
+        const r0 = iy * w;
+        const r1 = (iy + 1) * w;
 
-        for (let x = bx; x < bx + block && x < fw; x++) {
-          const xx = x + dx;
-          if (xx < 0 || xx >= fw) continue;
-          if (masked(maskA, x, scaleA) || masked(maskB, xx, scaleB)) continue;
+        for (let x = bx; x < bxEnd; x++) {
+          if (maskA[x]) continue;
+          const sx = x + dx;
+          const colB = Math.round(sx);
+          if (colB >= 0 && colB < w && maskB[colB]) continue;
+          const ix = Math.floor(sx);
+          if (ix < 0 || ix + 1 >= w) continue;
+          const fx = sx - ix;
 
-          const va = fa[y * fw + x] / 255;
-          const vb = fb[yy * fw + xx] / 255;
-          sa += Math.abs(va - vb);
-          sm += Math.max(va, vb);
-          n++;
+          const b00 = b[r0 + ix];
+          const b10 = b[r0 + ix + 1];
+          if (b00 < 0 || b10 < 0) continue;
+          const b01 = b[r1 + ix];
+          const b11 = b[r1 + ix + 1];
+          if (b01 < 0 || b11 < 0) continue;
+
+          const u = b00 + (b10 - b00) * fx;
+          const v = b01 + (b11 - b01) * fx;
+          const vb = u + (v - u) * fy;
+          const va = a[y * w + x];
+          const ad = va > vb ? va - vb : vb - va;
+
+          if (ad > strongDelta) strongCount++;
+          const d = ad - tol;
+          if (d > 0) sa += d;
+          sm += va > vb ? va : vb;
         }
       }
 
-      if (!n) continue;
+      if (sm <= 0) continue;
       sumAbs += sa;
       sumMax += sm;
-
-      if (sm < 0.25) continue;
-
+      if (sm < blockMinInk) continue;
       const d = sa / sm;
       blocks++;
       sumD += d;
@@ -2841,28 +2944,126 @@ function measureBlockStats(canonA, canonB, dx, dy) {
   }
 
   const mean = blocks > 0 ? sumD / blocks : 0;
-
   return {
+    l1: sumMax > 0 ? sumAbs / sumMax : 0,
     maxBlock,
     mean,
-    ratio: maxBlock / Math.max(0.004, mean),
-    l1: sumMax > 0 ? sumAbs / sumMax : 0,
+    ratio: maxBlock / Math.max(ratioFloor, mean),
+    strongCount,
     blocks
   };
 }
 
-/**
- * 두 마디가 '같은 마디'인지 엄격하게 판정한다.
- * 상관도(NCC) + 잉크 픽셀 차이(L1) + 국소 구조 차이(maxBlock·ratio) + 폭 일치를 모두 본다.
- * → 비슷하지만 프렛 숫자 하나만 다른 마디를 같은 마디로 착각하지 않는다.
- */
-function measuresMatch(canonA, canonB, options) {
-  const fail = reason => ({ ok: false, reason, ncc: 0, l1: 1, maxBlock: 1, ratio: 99 });
+// 미세 격자(224×144)를 A 의 정규화 좌표로 옮긴다 (대략 정렬·배율 추정용, 빠름).
+// rx: 가로 배율 (미세 격자 가운데 기준), ry: 세로 배율 (오선 위 기준점 고정)
+function measureFineUnified(canon, rx, ry) {
+  const fine = canon.signature.fine;
+  const FW = MEASURE_FINE_W;
+  const FH = MEASURE_FINE_H;
+  const dRow = MEASURE_CANON_H / FH;
+  const topRow = MEASURE_TOP_PAD / dRow;
+  const rowShift = topRow * (1 - ry);
+  const cxF = (FW - 1) / 2;
+  const g = new Float32Array(FW * FH);
+  const validRows = new Uint8Array(FH);
+  const validCols = new Uint8Array(FW);
 
-  if (!canonA || !canonB || !canonA.signature || !canonB.signature) {
-    return fail("no-signature");
+  for (let y = 0; y < FH; y++) {
+    const yb = y * ry + rowShift;
+    if (yb < 0 || yb > FH - 1) continue;
+    const y0 = Math.floor(yb);
+    const y1 = Math.min(FH - 1, y0 + 1);
+    const ty = yb - y0;
+    validRows[y] = 1;
+    const r0 = y0 * FW;
+    const r1 = y1 * FW;
+    const ro = y * FW;
+
+    for (let x = 0; x < FW; x++) {
+      const xb = (x - cxF) * rx + cxF;
+      if (xb < 0 || xb > FW - 1) continue;
+      validCols[x] = 1;
+      const x0 = Math.floor(xb);
+      const x1 = Math.min(FW - 1, x0 + 1);
+      const tx = xb - x0;
+      const v0 = fine[r0 + x0] + (fine[r0 + x1] - fine[r0 + x0]) * tx;
+      const v1 = fine[r1 + x0] + (fine[r1 + x1] - fine[r1 + x0]) * tx;
+      g[ro + x] = (v0 + (v1 - v0) * ty) / 255;
+    }
   }
 
+  return { g, validRows, validCols };
+}
+
+function measureFineCursorMask(canon, rx) {
+  const FW = MEASURE_FINE_W;
+  const mask = new Uint8Array(FW);
+  const cols = Array.isArray(canon.cursorCols) ? canon.cursorCols : [];
+  const w = canon.width || FW;
+  for (let i = 0; i < cols.length; i++) {
+    const a = (cols[i][0] - 4) * FW / w / rx - 1;
+    const b = (cols[i][1] + 4) * FW / w / rx + 1;
+    for (let x = Math.max(0, Math.floor(a)); x <= Math.min(FW - 1, Math.ceil(b)); x++) mask[x] = 1;
+  }
+  return mask;
+}
+
+// 미세 격자 배열 g 를 (x+fx, y+fy) 위치에서 이중선형 보간해 읽는다. 범위 밖은 -1.
+function measureSampleFine(g, validRows, x, y, fx, fy) {
+  const FW = MEASURE_FINE_W;
+  const FH = MEASURE_FINE_H;
+  const sx = x + fx;
+  const sy = y + fy;
+  const x0 = Math.floor(sx);
+  const y0 = Math.floor(sy);
+  if (x0 < 0 || x0 + 1 >= FW || y0 < 0 || y0 + 1 >= FH) return -1;
+  if (!validRows[y0] || !validRows[y0 + 1]) return -1;
+  const tx = sx - x0;
+  const ty = sy - y0;
+  const a = g[y0 * FW + x0] + (g[y0 * FW + x0 + 1] - g[y0 * FW + x0]) * tx;
+  const b = g[(y0 + 1) * FW + x0] + (g[(y0 + 1) * FW + x0 + 1] - g[(y0 + 1) * FW + x0]) * tx;
+  return a + (b - a) * ty;
+}
+
+// 겹침(fuzzy) 판정에서 노이즈 한 마디에 허용하는 완화 기준
+function measureRelaxedThresholds(opts) {
+  return {
+    l1Max: Math.min(MEASURE_RELAXED_CAPS.l1Max, opts.l1Max * 1.8),
+    maxBlockMax: Math.min(MEASURE_RELAXED_CAPS.maxBlockMax, opts.maxBlockMax * 1.12),
+    ratioMax: Math.min(MEASURE_RELAXED_CAPS.ratioMax, opts.ratioMax * 1.4),
+    strongMax: Math.max(opts.strongMax, Math.min(MEASURE_RELAXED_CAPS.strongMax, Math.round(opts.strongMax * 2.5)))
+  };
+}
+
+/**
+ * 두 마디를 픽셀 단위로 비교한다.
+ * 반환: { level: 2(일치) | 1(노이즈 의심 — 완화 기준만 만족) | 0(다름), ok, relaxedOk,
+ *         l1, maxBlock, mean, ratio, strongCount, blocks, dx, dy, ncc, reason }
+ */
+function measureCompare(canonA, canonB, options) {
+  const opts = Object.assign({
+    blockMinInk: 4,
+    strongDelta: MEASURE_MATCH_DEFAULTS.strongDelta,
+    ratioFloor: MEASURE_MATCH_DEFAULTS.ratioFloor,
+    diffTol: MEASURE_MATCH_DEFAULTS.diffTol,
+    floor: MEASURE_MATCH_DEFAULTS.floor,
+    widthTolerance: MEASURE_MATCH_DEFAULTS.widthTolerance,
+    l1Max: MEASURE_MATCH_DEFAULTS.l1Max,
+    maxBlockMax: MEASURE_MATCH_DEFAULTS.maxBlockMax,
+    ratioMax: MEASURE_MATCH_DEFAULTS.ratioMax,
+    strongMax: MEASURE_MATCH_DEFAULTS.strongMax,
+    alignCoarseX: MEASURE_MATCH_DEFAULTS.alignCoarseX,
+    alignCoarseY: MEASURE_MATCH_DEFAULTS.alignCoarseY,
+    alignPx: MEASURE_MATCH_DEFAULTS.alignPx,
+    edgeMargin: MEASURE_MATCH_DEFAULTS.edgeMargin
+  }, options || {});
+
+  const fail = (reason, extra) => Object.assign({
+    ok: false, relaxedOk: false, level: 0, reason, ncc: 0,
+    l1: 1, maxBlock: 1, mean: 0, ratio: 0, strongCount: 0, blocks: 0
+  }, extra || {});
+
+  if (!canonA || !canonB || !canonA.signature || !canonB.signature) return fail("no-signature");
   const sa = canonA.signature;
   const sb = canonB.signature;
 
@@ -2870,47 +3071,351 @@ function measuresMatch(canonA, canonB, options) {
     return fail("no-fine");
   }
 
-  const opts = Object.assign({}, MEASURE_MATCH_DEFAULTS, options || {});
   const wA = canonA.width || 0;
   const wB = canonB.width || 0;
-  const wTol = Math.max(opts.widthToleranceMin, Math.max(wA, wB) * opts.widthTolerance);
+  if (!(wA > 0) || !(wB > 0)) return fail("no-width");
+  if (Math.abs(wA - wB) / Math.max(wA, wB) > opts.widthTolerance) return fail("width");
 
-  if (Math.abs(wA - wB) > wTol) return fail("width");
+  // 완전히 같은 픽셀(같은 배열을 공유하는 사본 포함)이면 계산 없이 바로 일치
+  if (canonA === canonB || (canonA.rgba === canonB.rgba && wA === wB)) {
+    return {
+      ok: true, relaxedOk: true, level: 2, reason: "match-identical", ncc: 1,
+      l1: 0, maxBlock: 0, mean: 0, ratio: 0, strongCount: 0, blocks: 0,
+      dx: 0, dy: 0, kx: 1, coarseL1: 0
+    };
+  }
 
-  const blankA = sa.energy < opts.blankEnergy;
-  const blankB = sb.energy < opts.blankEnergy;
+  const hA = canonA.height || MEASURE_CANON_H;
 
-  if (blankA !== blankB) return fail("blank-mismatch");
+  const floor = opts.floor;
+  const a = measureInkOf(canonA, floor);
+  const maskA = measureCursorMaskPx(canonA, 1, wA);
 
-  const shift = measureBestShift(sa, sb);
-  if (!shift) return fail("no-shift");
+  // 1) 미세 격자(224×144)에서 대략적인 가로·세로 밀림을 찾는다 (실제 마디선 검출 흔들림 ±4×±2칸)
+  const FW = MEASURE_FINE_W;
+  const FH = MEASURE_FINE_H;
+  const bU = measureFineUnified(canonB, 1, 1);
+  const aFine = new Float32Array(FW * FH);
+  const bFine = new Float32Array(FW * FH);
+  for (let i = 0; i < aFine.length; i++) {
+    const va = sa.fine[i] / 255 - floor;
+    aFine[i] = va > 0 ? va : 0;
+    const vb = bU.g[i] - floor;
+    bFine[i] = vb > 0 ? vb : 0;
+  }
+  const maskFA = measureFineCursorMask(canonA, 1);
 
-  let best = null;
-
-  for (let oy = -1; oy <= 1; oy++) {
-    for (let ox = -1; ox <= 1; ox++) {
-      const st = measureBlockStats(canonA, canonB, shift.dx * 2 + ox, shift.dy * 2 + oy);
-      const score = st.maxBlock + st.l1 * 0.5;
-      if (!best || score < best.score) best = Object.assign({ score }, st);
+  // 후보를 (0,0)에 가까운 순으로 본다 — 손실이 같은 동률이면 '덜 움직인' 정렬을 고른다
+  // (성긴 마디는 1칸 밀어도 허용 오차 안에 들어와 손실이 0으로 같아질 수 있다)
+  const coarseOffsets = [];
+  for (let dy = -opts.alignCoarseY; dy <= opts.alignCoarseY; dy++) {
+    for (let dx = -opts.alignCoarseX; dx <= opts.alignCoarseX; dx++) {
+      coarseOffsets.push([dx, dy, dx * dx + dy * dy]);
     }
   }
+  coarseOffsets.sort((p, q) => p[2] - q[2]);
 
-  if (blankA && blankB) {
-    // 둘 다 거의 빈 마디: 상관도가 불안정하므로 실제 픽셀 차이만으로 비교
-    const ok = best.l1 <= opts.blankL1Max && best.maxBlock <= opts.blankBlockMax;
-    return Object.assign({ ok, reason: ok ? "match-blank" : "blank-diff", ncc: shift.ncc }, best);
+  // 미세 격자에서 (dx, dy) 밀림 + (rx) 가로 배율의 손실을 계산한다 (가운데 기준 배율)
+  // 미세 격자에서 (dx, dy) 만큼 밀었을 때의 정렬 손실 (대략 위치용)
+  const fineLoss = (dx, dy) => {
+    let sA = 0;
+    let sM = 0;
+    for (let y = 0; y < FH; y++) {
+      if (!bU.validRows[y]) continue;
+      for (let x = 2; x < FW - 2; x += 2) {
+        if (maskFA[x]) continue;
+        const vb = measureSampleFine(bFine, bU.validRows, x, y, dx, dy);
+        if (vb < 0) continue;
+        const va = aFine[y * FW + x];
+        const d = Math.abs(va - vb) - opts.diffTol;
+        if (d > 0) sA += d;
+        sM += va > vb ? va : vb;
+      }
+    }
+    return sM > 0 ? sA / sM : 1;
+  };
+
+  let cBest = { l: Infinity, fx: 0, fy: 0 };
+  for (const [dx, dy] of coarseOffsets) {
+    const loss = fineLoss(dx, dy);
+    if (loss < cBest.l) cBest = { l: loss, fx: dx, fy: dy };
   }
 
-  if (shift.ncc < opts.nccThreshold) {
-    return Object.assign(fail("ncc"), { ncc: shift.ncc });
+  // 2) 미세한 가로 배율 차이 보정 (1px 해상도 열 프로파일 사용):
+  //    마디선 검출 오차·zoom 차이로 같은 마디가 0.3~1%가량 다르게 잘릴 수 있다.
+  //    미세 격자는 해상도가 낮아 이 차이를 잘 못 가리므로, 표준 캔버스의 1px 열별 잉크 합(세로 프로파일)으로
+  //    배율(±2%)과 그에 맞는 가로 밀림(px)을 함께 찾는다.
+  const colA = new Float32Array(wA);
+  for (let y = 0; y < hA; y++) {
+    const r = y * wA;
+    for (let x = 0; x < wA; x++) colA[x] += a[r + x];
+  }
+  const hB = canonB.height || MEASURE_CANON_H;
+  const colB = new Float32Array(wB);
+  {
+    const rgbaB = canonB.rgba;
+    for (let y = 0; y < hB; y++) {
+      const r = y * wB;
+      for (let x = 0; x < wB; x++) {
+        const p = (r + x) * 4;
+        const v = (255 - Math.max(rgbaB[p], rgbaB[p + 1], rgbaB[p + 2])) / 255 - floor;
+        if (v > 0) colB[x] += v;
+      }
+    }
+  }
+  const cxP = (wA - 1) / 2;
+  const profileCost = (dxPx, rx) => {
+    let sA = 0;
+    let sM = 0;
+    for (let x = 4; x < wA - 4; x++) {
+      const va = colA[x];
+      const xb = ((x + dxPx) - cxP) * rx + cxP;
+      let v = 0;
+      if (xb >= 0) {
+        const i0 = Math.floor(xb);
+        if (i0 < wB - 1) {
+          const f = xb - i0;
+          v = colB[i0] + (colB[i0 + 1] - colB[i0]) * f;
+        } else if (i0 === wB - 1) {
+          v = colB[i0];
+        } else {
+          // 비교할 데이터가 없는 열(잘려 나간 부분): 0으로 보고 손실에 반영
+          v = 0;
+        }
+      }
+      const mx = va > v ? va : v;
+      const d = Math.abs(va - v) - 0.02 * mx;
+      if (d > 0) sA += d;
+      sM += mx;
+    }
+    return sM > 0 ? sA / sM : 1;
+  };
+  const cellX = wA / FW;
+  const cellY = hA / FH;
+  let kx = 1;
+  let gx = cBest.fx * cellX;
+  {
+    const baseDx = Math.round(cBest.fx * cellX);
+    // 후보 가로 밀림(px): 미세 격자 추정값 주변 ±10px + 0 주변 ±6px (동률이면 0에 가까운 쪽)
+    const dxCands = [];
+    const seen = {};
+    for (let d = 0; d <= 10; d++) {
+      for (const s of (d === 0 ? [0] : [-d, d])) {
+        const v1 = baseDx + s;
+        if (!seen[v1] && Math.abs(v1) <= 16) { seen[v1] = 1; dxCands.push(v1); }
+      }
+    }
+    for (let d = 0; d <= 6; d++) {
+      for (const s of (d === 0 ? [0] : [-d, d])) {
+        if (!seen[s]) { seen[s] = 1; dxCands.push(s); }
+      }
+    }
+    const rxList = [1.0, 1.004, 0.996, 1.008, 0.992, 1.012, 0.988, 1.016, 0.984, 1.02, 0.98];
+    let best = { l: Infinity, rx: 1, dx: 0 };
+    for (let i = 0; i < rxList.length; i++) {
+      const rx = rxList[i];
+      for (let k = 0; k < dxCands.length; k++) {
+        const loss = profileCost(dxCands[k], rx);
+        if (loss < best.l - 1e-9) best = { l: loss, rx, dx: dxCands[k] };
+      }
+    }
+    const refine = [best.rx - 0.003, best.rx - 0.0015, best.rx + 0.0015, best.rx + 0.003];
+    for (let i = 0; i < refine.length; i++) {
+      const rx = refine[i];
+      for (let d = -1; d <= 1; d++) {
+        const loss = profileCost(best.dx + d, rx);
+        if (loss < best.l - 1e-9) best = { l: loss, rx, dx: best.dx + d };
+      }
+    }
+    // 배율이 사실상 1이면 보정하지 않는다 (불필요한 재샘플링 방지)
+    kx = Math.abs(best.rx - 1) < 0.0008 ? 1 : best.rx;
+    gx = best.dx;
   }
 
-  const ok =
-    best.l1 <= opts.l1Max &&
-    best.maxBlock <= opts.maxBlockMax &&
-    best.ratio <= opts.ratioMax;
+  const b = measureUnifiedInkOf(canonB, wA, kx, 1, floor);
+  const maskB = measureCursorMaskPx(canonB, 1, wA);
+  const margin = opts.edgeMargin;
 
-  return Object.assign({ ok, reason: ok ? "match" : "local-diff", ncc: shift.ncc }, best);
+  const diffTol = opts.diffTol;
+
+  // 3) 세로 밀림 추정: 1px 행별 잉크 합(가로 프로파일)으로 dy 를 고른다 (가로 배율·밀림과 독립)
+  const rowA = new Float32Array(hA);
+  for (let y = 0; y < hA; y++) {
+    const r = y * wA;
+    let sm = 0;
+    for (let x = 0; x < wA; x++) sm += a[r + x];
+    rowA[y] = sm;
+  }
+  const rowB = new Float32Array(hB);
+  for (let y = 0; y < hB; y++) {
+    const r = y * wA;
+    let sm = 0;
+    for (let x = 0; x < wA; x++) {
+      const v = b[r + x];
+      if (v >= 0) sm += v;
+    }
+    rowB[y] = sm;
+  }
+  const rowProfileCost = dyPx => {
+    let sA = 0;
+    let sM = 0;
+    for (let y = 1; y < hA - 1; y++) {
+      const va = rowA[y];
+      const yy = y + dyPx;
+      const v = (yy >= 0 && yy < hB) ? rowB[yy] : 0;
+      const mx = va > v ? va : v;
+      const d = Math.abs(va - v) - 0.02 * mx;
+      if (d > 0) sA += d;
+      sM += mx;
+    }
+    return sM > 0 ? sA / sM : 1;
+  };
+  const gy0 = Math.round(cBest.fy * cellY);
+  const dyCands = [];
+  {
+    const seenDy = {};
+    for (let d = 0; d <= 8; d++) {
+      for (const sg of (d === 0 ? [0] : [-d, d])) {
+        const v1 = gy0 + sg;
+        if (!seenDy[v1] && Math.abs(v1) <= 14) { seenDy[v1] = 1; dyCands.push(v1); }
+      }
+    }
+    for (let d = 0; d <= 8; d++) {
+      for (const sg of (d === 0 ? [0] : [-d, d])) {
+        if (!seenDy[sg]) { seenDy[sg] = 1; dyCands.push(sg); }
+      }
+    }
+  }
+  let gy = gy0;
+  {
+    let bestRow = { l: Infinity, dy: gy0 };
+    for (let i = 0; i < dyCands.length; i++) {
+      const loss = rowProfileCost(dyCands[i]);
+      if (loss < bestRow.l - 1e-9) bestRow = { l: loss, dy: dyCands[i] };
+    }
+    gy = bestRow.dy;
+  }
+
+  // 4) 1px 해상도에서 미세 정렬 (가로 ±1px, 세로 ±1px → 0.5px 단위)
+  //    샘플링: 모든 행을 보고 가로는 2칸 간격(행마다 홀짝을 바꿔 모든 열을 고루 봄) — 1px 밀림도 놓치지 않는다
+  const pxLossInt = (dx, dy) => {
+    let sA = 0;
+    let sM = 0;
+    for (let y = 1; y < hA - 1; y++) {
+      const yy = y + dy;
+      if (yy < 0 || yy >= hA) continue;
+      const row = yy * wA;
+      const xStart = margin + (y & 1);
+      for (let x = xStart; x < wA - margin; x += 2) {
+        if (maskA[x]) continue;
+        const xx = x + dx;
+        if (xx < 0 || xx >= wA) continue;
+        const vb = b[row + xx];
+        if (vb < 0) continue;
+        const va = a[y * wA + x];
+        const d = Math.abs(va - vb) - diffTol;
+        if (d > 0) sA += d;
+        sM += va > vb ? va : vb;
+      }
+    }
+    return sM > 0 ? sA / sM : 1;
+  };
+  const pxLossFrac = (dx, dy) => {
+    let sA = 0;
+    let sM = 0;
+    for (let y = 1; y < hA - 1; y++) {
+      const xStart = margin + (y & 1);
+      for (let x = xStart; x < wA - margin; x += 2) {
+        if (maskA[x]) continue;
+        const sx = x + dx;
+        const sy = y + dy;
+        const ix = Math.floor(sx);
+        const iy = Math.floor(sy);
+        if (ix < 0 || iy < 0 || ix + 1 >= wA || iy + 1 >= hA) continue;
+        const b00 = b[iy * wA + ix]; if (b00 < 0) continue;
+        const b10 = b[iy * wA + ix + 1]; if (b10 < 0) continue;
+        const b01 = b[(iy + 1) * wA + ix]; if (b01 < 0) continue;
+        const b11 = b[(iy + 1) * wA + ix + 1]; if (b11 < 0) continue;
+        const fx = sx - ix;
+        const fy = sy - iy;
+        const u = b00 + (b10 - b00) * fx;
+        const v = b01 + (b11 - b01) * fx;
+        const vb = u + (v - u) * fy;
+        const va = a[y * wA + x];
+        const d = Math.abs(va - vb) - diffTol;
+        if (d > 0) sA += d;
+        sM += va > vb ? va : vb;
+      }
+    }
+    return sM > 0 ? sA / sM : 1;
+  };
+  const pxLoss = (dx, dy) => {
+    if (Number.isInteger(dx) && Number.isInteger(dy)) return pxLossInt(dx, dy);
+    return pxLossFrac(dx, dy);
+  };
+
+  let best = { l: Infinity, dx: 0, dy: 0 };
+  const bx0 = Math.round(gx);
+  const by0 = Math.round(gy);
+  const pxOffsets = [[0, 0], [0, -1], [0, 1], [-1, 0], [1, 0], [-1, -1], [1, -1], [-1, 1], [1, 1]];
+  for (const [ox, oy] of pxOffsets) {
+    const l = pxLossInt(bx0 + ox, by0 + oy);
+    if (l < best.l - 1e-9) best = { l, dx: bx0 + ox, dy: by0 + oy };
+  }
+  const ibx = best.dx;
+  const iby = best.dy;
+  const subOffsets = [[0, 0], [0, -0.5], [0, 0.5], [-0.5, 0], [0.5, 0], [-0.5, -0.5], [0.5, -0.5], [-0.5, 0.5], [0.5, 0.5]];
+  for (const [ox, oy] of subOffsets) {
+    const l = pxLossFrac(ibx + ox, iby + oy);
+    if (l < best.l - 1e-9) best = { l, dx: ibx + ox, dy: iby + oy };
+  }
+
+  const st = measurePixelStats(a, b, wA, hA, maskA, maskB, best.dx, best.dy, opts);
+  const strictOk =
+    st.l1 <= opts.l1Max &&
+    st.maxBlock <= opts.maxBlockMax &&
+    st.ratio <= opts.ratioMax &&
+    st.strongCount <= opts.strongMax;
+  const rel = measureRelaxedThresholds(opts);
+  const relaxedOk =
+    st.l1 <= rel.l1Max &&
+    st.maxBlock <= rel.maxBlockMax &&
+    st.ratio <= rel.ratioMax &&
+    st.strongCount <= rel.strongMax;
+
+  const coarse = measureBestShift(sa, sb);
+  const ncc = coarse ? coarse.ncc : 0;
+
+  let reason = "match";
+  if (!strictOk) {
+    if (st.strongCount > opts.strongMax) reason = "strong-diff";
+    else if (st.maxBlock > opts.maxBlockMax) reason = "local-diff";
+    else if (st.l1 > opts.l1Max) reason = "l1";
+    else if (st.ratio > opts.ratioMax) reason = "ratio";
+    else reason = "diff";
+  }
+
+  return Object.assign({}, st, {
+    ok: strictOk,
+    relaxedOk,
+    level: strictOk ? 2 : (relaxedOk ? 1 : 0),
+    reason: strictOk ? "match" : (relaxedOk ? "match-relaxed" : reason),
+    dx: best.dx,
+    dy: best.dy,
+    kx,
+    coarseL1: cBest.l,
+    ncc
+  });
+}
+
+/**
+ * 두 마디가 '같은 마디'인지 판정한다.
+ *  - 정렬 후에도 국소 잉크 차이가 뚜렷한 다른 마디(프렛 숫자 2↔3, 0↔8, 코드 C↔Cadd9)는 분리되고,
+ *  - 같은 마디의 미세 흔들림(±2~3px 시프트, 폭 ±4~8% 변동, 압축 잡음, 커서 잔상)은 통과한다.
+ * 반환값의 relaxedOk/level(1)은 '노이즈 의심' 수준 (겹침 정렬에서 한 마디까지 완화 허용용).
+ */
+function measuresMatch(canonA, canonB, options) {
+  return measureCompare(canonA, canonB, options);
 }
 
 // 마디 하나가 하이라이트된 정도(재생 위치 추정용)
@@ -2937,39 +3442,37 @@ function measureCursorCount(measure) {
  * 전체 마디 순서를 만든다.
  *
  * 핵심 원칙: '전역 중복 제거'를 하지 않는다. 다른 시간대에 다시 나오는 반복 마디는 절대 지우지 않는다.
- *  1) 같은 화면(직전 프레임과 마디 1:1 일치, 하이라이트만 이동): 새로 추가하지 않고
+ *  1) 같은 화면(직전 화면과 마디 1:1 일치, 하이라이트·커서만 이동): 새로 추가하지 않고
  *     하이라이트·커서가 가장 적은 깨끗한 사본으로 제자리 교체(in-place upgrade)만 한다.
- *     단, 재생 위치가 뒤로 되돌아간 경우(1절→2절 반복 등)는 새로운 반복 구간으로 보고 전부 추가한다.
- *  2) 스크롤 겹침: 직전 프레임 tail과 현재 프레임 head가 겹치는 최장 k개 마디만 합치고
- *     나머지는 순서대로 추가한다.
- *  3) 화면 전환(페이지 넘김 등): 겹침이 없으면 반복 마디가 포함돼 있어도 현재 프레임의
- *     모든 마디를 순서대로 추가한다.
+ *     노이즈로 1개 마디가 흐려져도(완화 기준) 같은 화면으로 본다.
+ *     단, 재생 위치가 이 화면의 '마지막 마디'까지 갔다가 '처음 마디'로 되돌아간 확실한 경우(1절→2절 반복)만
+ *     새 반복 구간으로 보고 전부 추가한다. 중간의 하이라이트 튐(2→1→2)은 반복으로 보지 않는다.
+ *  2) 더 짧은 프레임이 직전 화면의 일부(부분집합)와 일치하면 같은 화면의 일부만 인식된 조각으로 보고 합친다.
+ *  3) 스크롤 겹침: 직전 화면 tail과 현재 프레임 head가 겹치는 최장 k개 마디만 합치고 나머지는 순서대로 추가.
+ *     k≥3 이면 양 끝 앵커를 포함해 k-1개가 일치하고 나머지 한 마디가 완화 기준이면(노이즈·커서 열화) 겹침으로 인정.
+ *  4) 화면 전환(페이지 넘김 등): 겹침이 없으면 반복 마디가 포함돼 있어도 현재 프레임의 모든 마디를 순서대로 추가.
+ *  5) 전환 중 잡힌 더 짧은 프레임(직전 화면과 이어지지 않음)은 다음 프레임이 확인할 때까지 보류(pending)하고,
+ *     다음 프레임이 직전 화면과 이어지면 노이즈로 보고 버린다. 아니면 실제 짧은 페이지로 확정한다.
  */
 function assembleMeasureSequence(frameLists, options) {
   const opts = Object.assign({
-    duplicateThreshold: MEASURE_DUPLICATE_THRESHOLD,
-    nccThreshold: MEASURE_MATCH_DEFAULTS.nccThreshold,
-    l1Max: MEASURE_MATCH_DEFAULTS.l1Max,
-    maxBlockMax: MEASURE_MATCH_DEFAULTS.maxBlockMax,
-    ratioMax: MEASURE_MATCH_DEFAULTS.ratioMax,
+    keepAll: false,
     mergeSameScreen: true,
     mergeOverlap: true,
-    preserveRepeats: true,
-    keepAll: false
+    preserveRepeats: true
   }, options || {});
 
-  const matchOpts = {
-    nccThreshold: opts.nccThreshold,
-    l1Max: opts.l1Max,
-    maxBlockMax: opts.maxBlockMax,
-    ratioMax: opts.ratioMax
-  };
+  const matchOpts = Object.assign({}, MEASURE_MATCH_DEFAULTS);
+  const MATCH_KEYS = [
+    "floor", "diffTol", "widthTolerance", "l1Max", "maxBlockMax", "ratioMax", "ratioFloor",
+    "strongMax", "strongDelta", "alignCoarseX", "alignCoarseY", "alignPx", "edgeMargin", "blockMinInk"
+  ];
+  for (let i = 0; i < MATCH_KEYS.length; i++) {
+    const key = MATCH_KEYS[i];
+    if (opts[key] !== undefined) matchOpts[key] = opts[key];
+  }
 
   const slots = [];
-  let prevList = null;
-  let prevSlotRefs = null;
-  let prevHighlight = -1;
-
   const stats = {
     frames: frameLists.length,
     framesWithMeasures: 0,
@@ -2978,8 +3481,16 @@ function assembleMeasureSequence(frameLists, options) {
     duplicatesRemoved: 0,
     sameScreenMergedFrames: 0,
     sameScreenMergedMeasures: 0,
+    fuzzySameScreenFrames: 0,
+    partialFrames: 0,
+    partialMergedMeasures: 0,
     overlapMergedFrames: 0,
     overlapMergedMeasures: 0,
+    fuzzyOverlapFrames: 0,
+    fuzzyOverlapMeasures: 0,
+    transientFrames: 0,
+    transientMeasures: 0,
+    repeatRestarts: 0,
     screenChanges: 0,
     newMeasuresAdded: 0,
     totalFrameMeasures: 0,
@@ -2987,6 +3498,29 @@ function assembleMeasureSequence(frameLists, options) {
     uniqueMeasures: 0,
     cleanedHighlightMeasures: 0
   };
+
+  // 같은 (마디, 마디) 쌍은 한 번만 픽셀 비교한다 (겹침 후보 탐색에서 같은 쌍을 여러 번 묻는다)
+  const cmpCache = new Map();
+  const uidMap = new WeakMap();
+  let uidSeq = 0;
+  const uidOf = canon => {
+    let id = uidMap.get(canon);
+    if (id === undefined) {
+      id = ++uidSeq;
+      uidMap.set(canon, id);
+    }
+    return id;
+  };
+  const compare = (a, b) => {
+    const key = uidOf(a) + "|" + uidOf(b);
+    let res = cmpCache.get(key);
+    if (!res) {
+      res = measureCompare(a, b, matchOpts);
+      cmpCache.set(key, res);
+    }
+    return res;
+  };
+  const levelOf = (a, b) => compare(a, b).level;
 
   const appendAll = list => {
     const refs = [];
@@ -3015,132 +3549,294 @@ function assembleMeasureSequence(frameLists, options) {
     return false;
   };
 
+  // 현재 기준 화면(run): 직전에 확정된 화면의 마디 목록·슬롯·재생 위치 추적
+  let run = null;
+
+  const startRun = (list, refs, highlight) => {
+    run = {
+      // 기준 화면의 대표 마디는 슬롯에 남아 있는 '가장 깨끗한 사본'을 쓴다
+      // (하이라이트·커서가 남은 사본을 기준으로 삼으면 다음 프레임과의 비교가 흔들린다)
+      list: refs.map(ref => ref.measure),
+      refs: refs.slice(),
+      viewMaxHighlight: highlight,
+      prevHighlight: highlight
+    };
+  };
+
+  // 1:1 같은 화면 판정 — 모두 완화 기준 이상이고, '일치(2)'가 전부이거나 노이즈 1개(1)만 섞인 경우
+  const sameScreenCheck = (runList, list) => {
+    const n = list.length;
+    const levels = new Array(n);
+    let strict = 0;
+    let relaxed = 0;
+    for (let i = 0; i < n; i++) {
+      const lv = levelOf(runList[i], list[i]);
+      levels[i] = lv;
+      if (lv === 2) strict++;
+      else if (lv === 1) relaxed++;
+      else return { ok: false, exact: false, fuzzy: false, levels };
+    }
+    const exact = strict === n;
+    const fuzzy = !exact && (n === 1 ? relaxed <= 1 : (strict >= n - 1 && relaxed <= 1));
+    return { ok: exact || fuzzy, exact, fuzzy, levels };
+  };
+
+  // 더 짧은 프레임이 기존 화면의 일부(순서 유지 부분집합)와 일치하는지 → 매핑 배열 또는 null
+  const matchSubsequence = (runList, list) => {
+    const rLen = runList.length;
+    const n = list.length;
+    if (n >= rLen || n < 1) return null;
+    const map = new Array(n).fill(-1);
+    let j = 0;
+    let strict = 0;
+    let relaxed = 0;
+    for (let i = 0; i < n; i++) {
+      let found = -1;
+      for (let k = j; k < rLen; k++) {
+        const lv = levelOf(runList[k], list[i]);
+        if (lv >= 1) {
+          found = k;
+          if (lv === 2) strict++;
+          else relaxed++;
+          break;
+        }
+      }
+      if (found < 0) return null;
+      map[i] = found;
+      j = found + 1;
+    }
+    if (relaxed > 1) return null;
+    if (n >= 2 && strict < n - 1) return null;
+    return map;
+  };
+
+  // 스크롤 겹침: 기존 화면 tail 과 현재 프레임 head 의 최장 일치 k
+  //  - k=1, k=2: 모든 마디가 '일치'여야 한다 (적은 겹침에서 다른 마디를 지우지 않도록 엄격)
+  //  - k≥3: 최소 k-1개가 '일치'하고 나머지 한 마디는 '노이즈 의심(완화)'까지 허용
+  const findOverlap = (runList, list) => {
+    const rLen = runList.length;
+    const n = list.length;
+    const maxK = Math.min(rLen, n);
+    for (let k = maxK; k >= 1; k--) {
+      let strict = 0;
+      let relaxed = 0;
+      let ok = true;
+      for (let i = 0; i < k; i++) {
+        const lv = levelOf(runList[rLen - k + i], list[i]);
+        if (lv === 2) strict++;
+        else if (lv === 1) relaxed++;
+        else { ok = false; break; }
+      }
+      if (!ok) continue;
+      if (k === 1) { if (strict === 1) return { k, relaxedUsed: 0 }; continue; }
+      if (k === 2) { if (strict === 2) return { k, relaxedUsed: 0 }; continue; }
+      if (strict >= k - 1 && relaxed <= 1) return { k, relaxedUsed: relaxed };
+    }
+    return null;
+  };
+
+  const mergeOverlapInto = (runObj, list, ov, curHl) => {
+    const prevList = runObj.list;
+    const prevRefs = runObj.refs;
+    const k = ov.k;
+    const n = list.length;
+    const mergedRefs = [];
+
+    for (let i = 0; i < k; i++) {
+      const slot = prevRefs[prevList.length - k + i];
+      upgradeSlot(slot, list[i]);
+      stats.duplicatesRemoved++;
+      stats.overlapMergedMeasures++;
+      mergedRefs.push(slot);
+    }
+    if (ov.relaxedUsed > 0) {
+      stats.fuzzyOverlapFrames++;
+      stats.fuzzyOverlapMeasures += k;
+    }
+
+    if (k < n) {
+      stats.overlapMergedFrames++;
+      for (let i = k; i < n; i++) {
+        const slot = { measure: list[i] };
+        slots.push(slot);
+        mergedRefs.push(slot);
+        stats.newMeasuresAdded++;
+      }
+    } else {
+      // 현재 프레임 전체가 직전 화면 안에 이미 들어 있음(스크롤 되돌림 등)
+      stats.duplicateFrames++;
+    }
+
+    const mappedMax = runObj.viewMaxHighlight >= k ? runObj.viewMaxHighlight - k : -1;
+    const newMax = Math.max(curHl, mappedMax);
+    run = {
+      list: mergedRefs.map(ref => ref.measure),
+      refs: mergedRefs,
+      viewMaxHighlight: newMax,
+      prevHighlight: curHl >= 0 ? curHl : newMax
+    };
+  };
+
+  // 현재 프레임이 기준 화면과 이어지는지 (같은 화면 / 부분 조각 / 스크롤 겹침 중 하나)
+  const connectsToRun = list => {
+    if (!run) return false;
+    const rLen = run.list.length;
+    const n = list.length;
+    if (opts.mergeSameScreen) {
+      if (n === rLen && sameScreenCheck(run.list, list).ok) return true;
+      if (n < rLen && matchSubsequence(run.list, list)) return true;
+    }
+    if (opts.mergeOverlap && findOverlap(run.list, list)) return true;
+    return false;
+  };
+
+  // 한 프레임을 실제로 반영한다
+  const absorb = list => {
+    stats.framesWithMeasures++;
+    stats.totalFrameMeasures += list.length;
+
+    if (!run) {
+      const refs = appendAll(list);
+      stats.screenChanges++;
+      startRun(list, refs, measureHighlightIndex(list));
+      return;
+    }
+
+    const curHl = measureHighlightIndex(list);
+    const runList = run.list;
+    const rLen = runList.length;
+    const n = list.length;
+
+    // 1) 같은 화면(1:1): 하이라이트·커서만 이동, 노이즈 한 마디까지 허용
+    if (opts.mergeSameScreen && n === rLen) {
+      const chk = sameScreenCheck(runList, list);
+      if (chk.ok) {
+        // 재생 위치가 이 화면의 '마지막 마디'까지 간 뒤 '처음 마디'로 되돌아간 확실한 경우만 새 반복 구간
+        const wrapped = opts.preserveRepeats && n >= 2 && curHl === 0 && run.viewMaxHighlight >= n - 1;
+        if (wrapped) {
+          const refs = appendAll(list);
+          stats.screenChanges++;
+          stats.repeatRestarts++;
+          startRun(list, refs, curHl);
+          return;
+        }
+        for (let i = 0; i < n; i++) {
+          upgradeSlot(run.refs[i], list[i]);
+          stats.duplicatesRemoved++;
+          stats.sameScreenMergedMeasures++;
+        }
+        stats.duplicateFrames++;
+        stats.sameScreenMergedFrames++;
+        if (chk.fuzzy) stats.fuzzySameScreenFrames++;
+        // 다음 비교 기준: 확실히 일치한 마디는 슬롯의 깨끗한 사본으로 갱신, 노이즈 의심 마디는 기존 기준 유지
+        for (let i = 0; i < n; i++) if (chk.levels[i] === 2) runList[i] = run.refs[i].measure;
+        if (curHl >= 0) {
+          run.prevHighlight = curHl;
+          if (curHl > run.viewMaxHighlight) run.viewMaxHighlight = curHl;
+        }
+        return;
+      }
+    }
+
+    // 2) 같은 화면의 일부만 인식된 조각 (더 짧은 프레임) — 기준 화면은 유지하고 사본만 갱신
+    if (opts.mergeSameScreen && n < rLen) {
+      const map = matchSubsequence(runList, list);
+      if (map) {
+        for (let i = 0; i < n; i++) {
+          upgradeSlot(run.refs[map[i]], list[i]);
+          stats.duplicatesRemoved++;
+          stats.sameScreenMergedMeasures++;
+        }
+        stats.duplicateFrames++;
+        stats.sameScreenMergedFrames++;
+        stats.partialFrames++;
+        stats.partialMergedMeasures += n;
+        return;
+      }
+    }
+
+    // 3) 스크롤 겹침 (직전 화면 tail ↔ 현재 head; k≥3 이면 노이즈 한 마디 허용)
+    if (opts.mergeOverlap) {
+      const ov = findOverlap(runList, list);
+      if (ov) {
+        mergeOverlapInto(run, list, ov, curHl);
+        return;
+      }
+    }
+
+    // 4) 화면이 통째로 바뀜(페이지 넘김 등): 반복 마디가 있어도 전부 순서대로 추가
+    const refs = appendAll(list);
+    stats.screenChanges++;
+    startRun(list, refs, curHl);
+  };
+
+  // 짧은 프레임 보류(pending): 직전 화면과 이어지지 않는 더 짧은 프레임은 곧바로 추가하지 않고
+  // 다음 프레임이 확인해 줄 때까지 기다린다.
+  //  - 다음 프레임이 보류 직전 화면과 이어지면 → 보류 프레임은 화면 전환 중 잡힌 노이즈(버림)
+  //  - 다음 프레임이 보류 프레임 자체와 이어지거나 다른 화면이면 → 실제 짧은 페이지로 확정
+  let pending = null;
+
   for (const rawList of frameLists) {
     const list = Array.isArray(rawList) ? rawList : [];
-
     if (list.length === 0) {
       stats.emptyFrames++;
       continue;
     }
 
-    stats.framesWithMeasures++;
-    stats.totalFrameMeasures += list.length;
-
-    if (opts.keepAll || slots.length === 0 || !prevList) {
-      const refs = appendAll(list);
+    if (opts.keepAll) {
+      stats.framesWithMeasures++;
+      stats.totalFrameMeasures += list.length;
+      appendAll(list);
       stats.screenChanges++;
-      prevList = list;
-      prevSlotRefs = refs;
-      prevHighlight = measureHighlightIndex(list);
       continue;
     }
 
-    const curHighlight = measureHighlightIndex(list);
-
-    // 1) 직전 프레임과 마디 구성이 1:1로 같은가? (하이라이트/커서만 이동한 같은 화면)
-    let allSame = false;
-
-    if (opts.mergeSameScreen && list.length === prevList.length) {
-      allSame = true;
-      for (let i = 0; i < list.length; i++) {
-        if (!measuresMatch(prevList[i], list[i], matchOpts).ok) {
-          allSame = false;
-          break;
-        }
-      }
+    if (!run) {
+      absorb(list);
+      continue;
     }
 
-    if (allSame) {
-      const restarted =
-        opts.preserveRepeats &&
-        prevHighlight >= 0 &&
-        curHighlight >= 0 &&
-        curHighlight < prevHighlight;
+    if (pending) {
+      const pend = pending;
+      pending = null;
 
-      if (restarted) {
-        // 같은 마디 구성이지만 재생 위치가 처음으로 되돌아감(1절→2절 반복 등)
-        // → 같은 화면의 반복 캡처가 아니라 새 반복 구간으로 보고 모든 마디를 추가한다.
-        const refs = appendAll(list);
-        stats.screenChanges++;
-        prevList = list;
-        prevSlotRefs = refs;
-        prevHighlight = curHighlight;
+      // 1) 다음 프레임이 보류 프레임 자체와 이어지면 → 보류 프레임은 실제 화면
+      if (pend.list.length === list.length && sameScreenCheck(pend.list, list).ok) {
+        absorb(pend.list);
+        absorb(list);
         continue;
       }
-
-      for (let i = 0; i < list.length; i++) {
-        upgradeSlot(prevSlotRefs[i], list[i]);
-        stats.duplicatesRemoved++;
-        stats.sameScreenMergedMeasures++;
+      if (findOverlap(pend.list, list)) {
+        absorb(pend.list);
+        absorb(list);
+        continue;
       }
-
-      stats.duplicateFrames++;
-      stats.sameScreenMergedFrames++;
-      prevList = list;
-      if (curHighlight >= 0) prevHighlight = curHighlight;
+      // 2) 다음 프레임이 보류 직전 화면과 이어지면 → 보류 프레임은 전환 중 노이즈
+      if (connectsToRun(list)) {
+        stats.transientFrames++;
+        stats.transientMeasures += pend.list.length;
+        absorb(list);
+        continue;
+      }
+      // 3) 그 밖에는 보류 프레임을 실제 화면으로 확정하고 현재 프레임을 따로 처리
+      absorb(pend.list);
+      if (list.length < run.list.length && !connectsToRun(list)) {
+        pending = { list };
+        continue;
+      }
+      absorb(list);
       continue;
     }
 
-    // 2) 스크롤 겹침: 직전 프레임 tail과 현재 프레임 head의 최장 일치 k
-    let bestK = 0;
-
-    if (opts.mergeOverlap) {
-      const maxK = Math.min(prevList.length, list.length);
-
-      for (let k = maxK; k >= 1; k--) {
-        let ok = true;
-
-        for (let i = 0; i < k; i++) {
-          if (!measuresMatch(prevList[prevList.length - k + i], list[i], matchOpts).ok) {
-            ok = false;
-            break;
-          }
-        }
-
-        if (ok) { bestK = k; break; }
-      }
-    }
-
-    if (bestK >= 1) {
-      const refs = [];
-
-      for (let i = 0; i < bestK; i++) {
-        const slot = prevSlotRefs[prevList.length - bestK + i];
-        upgradeSlot(slot, list[i]);
-        stats.duplicatesRemoved++;
-        stats.overlapMergedMeasures++;
-        refs.push(slot);
-      }
-
-      if (bestK < list.length) {
-        stats.overlapMergedFrames++;
-        for (let i = bestK; i < list.length; i++) {
-          const slot = { measure: list[i] };
-          slots.push(slot);
-          refs.push(slot);
-          stats.newMeasuresAdded++;
-        }
-      } else {
-        // 현재 프레임 전체가 직전 프레임 안에 이미 들어 있음(스크롤 되돌림 등)
-        stats.duplicateFrames++;
-      }
-
-      prevList = list;
-      prevSlotRefs = refs;
-      if (curHighlight >= 0) prevHighlight = curHighlight;
+    // 직전 화면보다 짧으면서 이어지지 않는 프레임은 보류 후 다음 프레임으로 확인
+    if (list.length < run.list.length && !connectsToRun(list)) {
+      pending = { list };
       continue;
     }
-
-    // 3) 화면이 통째로 바뀜(페이지 넘김 등): 반복 마디가 있어도 전부 순서대로 추가
-    {
-      const refs = appendAll(list);
-      stats.screenChanges++;
-      prevList = list;
-      prevSlotRefs = refs;
-      prevHighlight = curHighlight;
-      continue;
-    }
+    absorb(list);
   }
+
+  if (pending) absorb(pending.list);
 
   stats.uniqueMeasures = slots.length;
 
@@ -3457,6 +4153,15 @@ function updateMeasureDetectUI() {
     `재생 하이라이트 정리 ${st.cleanedHighlightMeasures || 0}개`,
     `한 줄 4마디 × 한 페이지 ${perPage}줄 → ${pageCount}페이지`
   ];
+
+  // 노이즈 보정 진단: 실제 영상에서 흔들림으로 판정이 흔들린 부분을 따로 알려 준다
+  const fixBits = [];
+  if (st.fuzzySameScreenFrames) fixBits.push(`노이즈 낀 같은 화면 ${st.fuzzySameScreenFrames}장 보정`);
+  if (st.partialMergedMeasures) fixBits.push(`일부만 인식된 같은 화면 ${st.partialFrames || 0}장(마디 ${st.partialMergedMeasures}개) 합침`);
+  if (st.fuzzyOverlapFrames) fixBits.push(`노이즈 낀 스크롤 겹침 ${st.fuzzyOverlapFrames}건 보정`);
+  if (st.transientFrames) fixBits.push(`화면 전환 중 짧은 프레임 ${st.transientFrames}장 무시`);
+  if (st.repeatRestarts) fixBits.push(`재생 반복 시작 ${st.repeatRestarts}번 감지`);
+  if (fixBits.length) parts.push(fixBits.join(" · "));
 
   if (detectInfo.partialSkipped > 0) {
     parts.push(`화면 가장자리서 잘린 마디 조각 ${detectInfo.partialSkipped}개 제외`);
