@@ -135,13 +135,14 @@
     <section class="page" id="page4">
       <h1>완성 및 PDF</h1>
       <p class="description">
-        중복 마디를 제거하고 한 줄 4마디 · 한 페이지 4줄로 A4 세로 악보를 만듭니다.
+        스크롤로 겹친 마디와 같은 화면을 반복 캡처한 마디만 합치고,
+        다른 시간대에 다시 나오는 반복 마디는 그대로 남긴 뒤 한 줄 4마디 · 한 페이지 4줄로 A4 세로 악보를 만듭니다.
         기타 6줄 TAB 악보와 5줄 오선 악보를 모두 지원합니다.
       </p>
 
       <div class="pdf-info">
         <strong>A4 세로 악보</strong>
-        <span>가로 TAB 악보 → 마디 단위 분할 · 중복 마디 제거 · 재생 하이라이트 정리 → 한 줄 4마디 · 페이지당 4줄 배치</span>
+        <span>가로 TAB 악보 → 마디 단위 분할 · 연속 프레임 겹침만 연결(반복 마디 보존) · 재생 하이라이트 정리 → 한 줄 4마디 · 페이지당 4줄 배치</span>
         <span>세로로 스크롤되는 악보는 겹침을 이어 붙여 오선(줄)을 검출하고 4마디씩 분할합니다.</span>
       </div>
 
@@ -182,6 +183,14 @@
             <span>검출 민감도 <b id="sensitivityValue">50</b></span>
             <input type="range" id="sensitivity" min="1" max="99" value="50" step="1">
           </label>
+          <label class="field">
+            <span>겹침·반복 판정</span>
+            <select id="mergeStrictness">
+              <option value="safe" selected>표준 (반복 마디 모두 보존)</option>
+              <option value="strict">엄격 (조금만 달라도 별개 마디)</option>
+              <option value="loose">느슨 (흐릿한 영상)</option>
+            </select>
+          </label>
         </div>
         <label class="check-row">
           <input type="checkbox" id="cleanHighlight" checked>
@@ -190,6 +199,10 @@
         <label class="check-row">
           <input type="checkbox" id="autoSplit" checked>
           <span>세로 악보에서 한 줄에 5마디 이상이면 4마디씩 잘라 나누기</span>
+        </label>
+        <label class="check-row">
+          <input type="checkbox" id="keepAllFrames">
+          <span>모든 프레임의 마디를 그대로 추가 (자동 합치기 끄기 — 마디가 빠졌을 때 복구용)</span>
         </label>
         <div class="re-detect-row">
           <button class="secondary" id="redetectButton">줄 검출 다시 실행</button>

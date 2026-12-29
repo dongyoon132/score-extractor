@@ -27,6 +27,8 @@ const sensitivityInput = document.getElementById("sensitivity");
 const sensitivityValue = document.getElementById("sensitivityValue");
 const autoSplitCheckbox = document.getElementById("autoSplit");
 const cleanHighlightCheckbox = document.getElementById("cleanHighlight");
+const mergeStrictnessSelect = document.getElementById("mergeStrictness");
+const keepAllFramesCheckbox = document.getElementById("keepAllFrames");
 const redetectButton = document.getElementById("redetectButton");
 const detectBadge = document.getElementById("detectBadge");
 const detectSummary = document.getElementById("detectSummary");
@@ -380,7 +382,10 @@ function captureFrame() {
   return captureCanvas;
 }
 
-// 분석용 축소 이미지 (32×32 흑백 밝기 배열)
+// 분석용 축소 이미지 (32×32 '잉크 밝기' 배열)
+// R·G·B 중 가장 밝은 값을 쓰기 때문에 노란 재생 하이라이트·파란 커서 같은
+// 색깔 배경은 밝게(잉크 아님) 읽힌다 → 하이라이트가 한 마디씩 움직여도
+// '화면이 바뀌었다'고 오인하지 않고, 진짜 악보(검은 잉크) 변화만 감지한다.
 function getAnalysisData(canvas) {
   if (!analysisCanvas) {
     analysisCanvas = document.createElement("canvas");
@@ -396,16 +401,13 @@ function getAnalysisData(canvas) {
   analysisCtx.drawImage(canvas, 0, 0, 32, 32);
 
   const pixels = analysisCtx.getImageData(0, 0, 32, 32).data;
-  const gray = new Float32Array(32 * 32);
+  const ink = new Float32Array(32 * 32);
 
   for (let i = 0, g = 0; i < pixels.length; i += 4, g++) {
-    gray[g] =
-      pixels[i] * 0.299 +
-      pixels[i + 1] * 0.587 +
-      pixels[i + 2] * 0.114;
+    ink[g] = Math.max(pixels[i], pixels[i + 1], pixels[i + 2]);
   }
 
-  return gray;
+  return ink;
 }
 
 function compareFrames(a, b) {
@@ -418,6 +420,96 @@ function compareFrames(a, b) {
   }
 
   return total / a.length;
+}
+
+/**
+ * 자동 캡처 판정 상태 기계 (순수 함수 — DOM·비디오 접근 없음, 단위 테스트 가능).
+ *
+ * 프레임마다 잉크 밝기 프로필 차이를 받아서 '지금 장면을 저장할지' 결정한다.
+ *  1) 화면이 멈추면 stableRequired 동안 조용해진 뒤 한 번 저장한다.
+ *  2) 페이지가 통째로 바뀐 큰 변화(bigChangeThreshold)는 기다리지 않고 바로 저장한다.
+ *  3) 스크롤처럼 계속 변하는 동안에도 motionSaveInterval 마다 중간 장면을 저장해
+ *     '잠깐 지나가는 마디'를 통째로 건너뛰지 않는다.
+ *  4) 아주 천천히 밀리는 화면도 마지막 저장본과의 누적 차이(driftThreshold)로 감지한다.
+ */
+function createCaptureSampler(options) {
+  const opts = Object.assign({
+    changeThreshold: 4.0,
+    driftThreshold: 6.0,
+    bigChangeThreshold: 14.0,
+    stableRequired: 0.35,
+    minSaveInterval: 0.3,
+    motionSaveInterval: 0.7,
+    minSaveDifference: 2.0
+  }, options || {});
+
+  let prevProfile = null;
+  let lastSavedProfile = null;
+  let lastChangeTime = 0;
+  let lastSavedTime = -999;
+  let pending = false;
+
+  function save(time, profile) {
+    lastSavedProfile = profile;
+    lastSavedTime = time;
+  }
+
+  function push(time, profile) {
+    if (!prevProfile) {
+      prevProfile = profile;
+      lastChangeTime = time;
+      pending = true;
+      return { save: false, reason: "first" };
+    }
+
+    const d = compareFrames(prevProfile, profile);
+    const drift = compareFrames(lastSavedProfile, profile);
+    const changed = d >= opts.changeThreshold || drift >= opts.driftThreshold;
+    prevProfile = profile;
+
+    if (changed) {
+      lastChangeTime = time;
+      pending = true;
+    }
+
+    const sinceSaved = time - lastSavedTime;
+    const quiet = time - lastChangeTime;
+
+    // 페이지 전환처럼 큰 변화는 기다리지 않고 바로 저장
+    if (changed && d >= opts.bigChangeThreshold && sinceSaved >= opts.minSaveInterval && drift >= opts.minSaveDifference) {
+      save(time, profile);
+      return { save: true, reason: "big-change" };
+    }
+
+    if (pending && quiet >= opts.stableRequired) {
+      if (drift >= opts.minSaveDifference && sinceSaved >= opts.minSaveInterval) {
+        save(time, profile);
+        pending = false;
+        return { save: true, reason: "stable" };
+      }
+      pending = false;
+      return { save: false, reason: "stable-same" };
+    }
+
+    // 계속 움직이는 중(스크롤 등): 저장 간격이 너무 벌어지면 중간 장면이라도 저장
+    if (changed && quiet < opts.stableRequired && sinceSaved >= opts.motionSaveInterval && drift >= opts.minSaveDifference) {
+      save(time, profile);
+      return { save: true, reason: "motion" };
+    }
+
+    return { save: false, reason: "wait" };
+  }
+
+  // 분석 종료(또는 사용자가 중지)했을 때 마지막으로 보고 있던 장면 저장 판정
+  function flush(time, profile) {
+    if (compareFrames(lastSavedProfile, profile) >= opts.minSaveDifference) {
+      save(time, profile);
+      return { save: true, reason: "final" };
+    }
+    return { save: false, reason: "final-same" };
+  }
+
+  return { push, flush };
 }
 
 function updateProgress(percent, status, detail) {
@@ -508,6 +600,7 @@ async function analyzeVideo() {
   document.getElementById("stopAnalysis").disabled = false;
 
   const previousMuted = video.muted;
+  const previousRate = video.playbackRate || 1;
 
   try {
     video.pause();
@@ -516,29 +609,107 @@ async function analyzeVideo() {
 
     video.muted = true;
 
-    await video.play();
+    try { video.playbackRate = 1; } catch (error) {}
 
-    let previousData = null;
-    let lastSavedData = null;
-    let lastSavedTime = -999;
-    let lastChangeTime = video.currentTime;
+    const sampler = createCaptureSampler({
+      changeThreshold: 4.0,
+      driftThreshold: 6.0,
+      bigChangeThreshold: 14.0,
+      stableRequired: 0.35,
+      minSaveInterval: 0.3,
+      motionSaveInterval: 0.7,
+      minSaveDifference: 2.0
+    });
 
-    let hasPendingChange = true;
-
-    const sampleInterval = 250;
-    const changeThreshold = 9;
-    const stableRequired = 1.0;
-
-    // 태블릿 화면 잠금 등으로 재생이 멈춘 채 무한 대기하는 것을 방지
+    let sampling = true;
+    let lastSampleAt = 0;
     let lastSeenTime = video.currentTime;
     let lastAdvanceAt = Date.now();
+
+    const saveFrame = (canvas, time, reason) => {
+      addImage(
+        canvas.toDataURL("image/jpeg", 0.95),
+        `${time.toFixed(1)}초`
+      );
+      console.log(`[자동 추출] ${time.toFixed(1)}초 장면 저장 (${reason})`);
+    };
+
+    const processCurrentFrame = time => {
+      if (
+        video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
+        video.seeking
+      ) {
+        return "skip";
+      }
+
+      const canvas = captureFrame();
+      if (!canvas) return "skip";
+
+      const profile = getAnalysisData(canvas);
+      if (!profile) return "skip";
+
+      const decision = sampler.push(time, profile);
+
+      if (decision.save) saveFrame(canvas, time, decision.reason);
+
+      return decision.reason;
+    };
+
+    // 브라우저가 지원하면 requestVideoFrameCallback으로 실제 표시되는 모든
+    // 비디오 프레임 시점에 맞춰 샘플링한다(1배속 재생 중에도 빠른 화면 전환을 놓치지 않음).
+    const useVideoFrameCallback =
+      typeof video.requestVideoFrameCallback === "function";
+    let frameCallbackHandle = null;
+
+    const onVideoFrame = (now, metadata) => {
+      if (!sampling) return;
+
+      try {
+        const mediaTime = metadata && Number.isFinite(metadata.mediaTime)
+          ? metadata.mediaTime
+          : video.currentTime;
+        const clock = Date.now();
+
+        if (clock - lastSampleAt >= 40) {
+          lastSampleAt = clock;
+          processCurrentFrame(mediaTime);
+        }
+      } catch (error) {
+        console.error(error);
+      }
+
+      if (sampling && mediaTimeInRange(metadata) && !stopRequested && !video.ended) {
+        frameCallbackHandle = video.requestVideoFrameCallback(onVideoFrame);
+      }
+    };
+
+    const mediaTimeInRange = metadata => {
+      const mediaTime = metadata && Number.isFinite(metadata.mediaTime)
+        ? metadata.mediaTime
+        : video.currentTime;
+      return mediaTime < end;
+    };
+
+    if (useVideoFrameCallback) {
+      frameCallbackHandle = video.requestVideoFrameCallback(onVideoFrame);
+    }
+
+    await video.play();
 
     while (
       !stopRequested &&
       video.currentTime < end &&
       !video.ended
     ) {
-      await wait(sampleInterval);
+      await wait(useVideoFrameCallback ? 120 : 80);
+
+      if (!useVideoFrameCallback) {
+        // rVFC가 없는 브라우저: 일정 간격으로 직접 샘플링
+        processCurrentFrame(video.currentTime);
+      } else if (Date.now() - lastSampleAt > 300) {
+        // rVFC가 잠시 끊긴 경우(정지 화면 등)를 대비한 폴백 샘플링
+        processCurrentFrame(video.currentTime);
+      }
 
       if (video.currentTime !== lastSeenTime) {
         lastSeenTime = video.currentTime;
@@ -547,96 +718,39 @@ async function analyzeVideo() {
         throw new Error("영상 재생이 멈춰 분석을 종료했습니다. 화면을 켠 상태로 다시 시도해 주세요.");
       }
 
-      if (
-        video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
-        video.seeking
-      ) {
-        continue;
-      }
-
-      const currentTime = video.currentTime;
-      const canvas = captureFrame();
-
-      if (!canvas) continue;
-
-      const currentData = getAnalysisData(canvas);
-      if (!currentData) continue;
-
-      if (previousData === null) {
-        lastChangeTime = currentTime;
-        hasPendingChange = true;
-      } else {
-        const difference = compareFrames(
-          previousData,
-          currentData
-        );
-
-        if (difference >= changeThreshold) {
-          lastChangeTime = currentTime;
-          hasPendingChange = true;
-        }
-      }
-
-      if (
-        hasPendingChange &&
-        currentTime - lastChangeTime >= stableRequired
-      ) {
-        const finalCanvas = captureFrame();
-
-        if (finalCanvas) {
-          const finalData = getAnalysisData(finalCanvas);
-
-          const differenceFromSaved = lastSavedData
-            ? compareFrames(lastSavedData, finalData)
-            : 100;
-
-          if (
-            differenceFromSaved >= 3 &&
-            currentTime - lastSavedTime >= 0.8
-          ) {
-            addImage(
-              finalCanvas.toDataURL("image/jpeg", 0.95),
-              `${currentTime.toFixed(1)}초`
-            );
-
-            lastSavedData = finalData;
-            lastSavedTime = currentTime;
-          }
-        }
-
-        hasPendingChange = false;
-      }
-
-      previousData = currentData;
-
       const progress =
-        ((currentTime - start) / (end - start)) * 100;
+        ((video.currentTime - start) / (end - start)) * 100;
 
       updateProgress(
         progress,
         "영상 분석 중",
-        `${currentTime.toFixed(1)}초 / ${end.toFixed(1)}초 · 추출 ${selectedImages.length}장`
+        `${video.currentTime.toFixed(1)}초 / ${end.toFixed(1)}초 · 추출 ${selectedImages.length}장`
       );
     }
 
-    if (!stopRequested) {
-      const finalCanvas = captureFrame();
+    sampling = false;
 
-      if (finalCanvas) {
-        const finalData = getAnalysisData(finalCanvas);
+    if (
+      frameCallbackHandle !== null &&
+      typeof video.cancelVideoFrameCallback === "function"
+    ) {
+      try { video.cancelVideoFrameCallback(frameCallbackHandle); } catch (error) {}
+    }
 
-        const difference = lastSavedData
-          ? compareFrames(lastSavedData, finalData)
-          : 100;
+    // 영상 끝/중지 시 보고 있던 마지막 장면도 빠뜨리지 않고 저장한다
+    const finalCanvas = captureFrame();
 
-        if (difference >= 3) {
-          addImage(
-            finalCanvas.toDataURL("image/jpeg", 0.95),
-            `${video.currentTime.toFixed(1)}초`
-          );
-        }
+    if (finalCanvas) {
+      const finalData = getAnalysisData(finalCanvas);
+      const finalTime = Math.min(video.currentTime, end);
+      const finalDecision = sampler.flush(finalTime, finalData);
+
+      if (finalDecision.save) {
+        saveFrame(finalCanvas, finalTime, finalDecision.reason);
       }
+    }
 
+    if (!stopRequested) {
       updateProgress(
         100,
         "분석 완료",
@@ -658,6 +772,7 @@ async function analyzeVideo() {
   } finally {
     video.pause();
     video.muted = previousMuted;
+    try { video.playbackRate = previousRate; } catch (error) {}
 
     isAnalyzing = false;
 
@@ -1146,6 +1261,9 @@ async function runMeasurePipeline(loadedImages, options) {
   const sensitivity = Number(sensitivityInput.value) || 50;
   const clean = cleanHighlightCheckbox ? cleanHighlightCheckbox.checked !== false : true;
   const detectOpts = { sensitivity, autoSplit: true };
+  const keepAll = keepAllFramesCheckbox ? keepAllFramesCheckbox.checked === true : false;
+  const presetName = mergeStrictnessSelect ? mergeStrictnessSelect.value : "safe";
+  const matchPreset = MEASURE_MATCH_PRESETS[presetName] || MEASURE_MATCH_PRESETS.safe;
 
   // 1단계: 프레임별로 오선·마디선만 분석한다 (큰 픽셀 버퍼는 프레임마다 바로 버려 메모리를 아낀다)
   const frames = [];
@@ -1259,9 +1377,11 @@ async function runMeasurePipeline(loadedImages, options) {
   }
 
   // 겹치는 마디는 빼고 고유 마디 순서로 이어 붙이기 (+ 깨끗한 사본 고르기)
-  const assembled = assembleMeasureSequence(frameLists, {
-    duplicateThreshold: MEASURE_DUPLICATE_THRESHOLD
-  });
+  // - 다른 시간대의 반복 마디는 지우지 않고, 직전 프레임과의 같은 화면/스크롤 겹침만 합친다.
+  const assembled = assembleMeasureSequence(frameLists, Object.assign(
+    { duplicateThreshold: MEASURE_DUPLICATE_THRESHOLD, keepAll },
+    matchPreset
+  ));
 
   if (assembled.master.length === 0) {
     return { ok: false, reason: "완성된 마디를 찾지 못했습니다." };
@@ -1446,8 +1566,34 @@ const MEASURE_CANON_H = MEASURE_TOP_PAD + (MEASURE_MAX_LINES - 1) * MEASURE_LINE
 const MEASURE_MAX_WIDTH = 2600;
 const MEASURE_SIG_W = 112;
 const MEASURE_SIG_H = 36;
+const MEASURE_FINE_W = 224;
+const MEASURE_FINE_H = 72;
+const MEASURE_FINE_BLOCK = 4;
 const MEASURE_DUPLICATE_THRESHOLD = 0.85;
 const MEASURE_BLANK_ENERGY = 0.35;
+
+// 마디 동일 판정: 상관도만 보지 않고 잉크 픽셀 차이·국소 구조 일치를 함께 본다.
+// 숫자 하나(2↔3 등)만 다른 마디는 국소 차이 집중도(ratio)에서 걸러진다.
+// 임계값은 실제 캡처(축소·JPEG·미세 흔들림)로 인한 같은 마디 간 잡음(합성 21프레임 실측:
+// NCC≥0.89, L1≤0.19, ratio≤18)을 통과시키고, 다른 마디(NCC≤0.80, L1≥0.21)는 막도록 잡았다.
+const MEASURE_MATCH_DEFAULTS = {
+  nccThreshold: 0.85,
+  l1Max: 0.20,
+  maxBlockMax: 0.90,
+  ratioMax: 22,
+  widthTolerance: 0.025,
+  widthToleranceMin: 5,
+  blankEnergy: 0.35,
+  blankL1Max: 0.05,
+  blankBlockMax: 0.20
+};
+
+// 사용자가 고를 수 있는 판정 강도 (기본: 표준 · 반복 마디 보존)
+const MEASURE_MATCH_PRESETS = {
+  safe: { nccThreshold: 0.85, l1Max: 0.20, maxBlockMax: 0.90, ratioMax: 22 },
+  strict: { nccThreshold: 0.90, l1Max: 0.14, maxBlockMax: 0.75, ratioMax: 12 },
+  loose: { nccThreshold: 0.80, l1Max: 0.24, maxBlockMax: 0.95, ratioMax: 30 }
+};
 
 function detectClamp(value, lo, hi) {
   return Math.max(lo, Math.min(hi, value));
@@ -2477,11 +2623,22 @@ function buildCanonicalMeasure(srcWidth, srcHeight, rgba, geom, options) {
     }
   }
 
+  // 재생 커서를 지운 열을 표준 캔버스 좌표로 기록 (나중에 같은 마디 비교 시 그 열은 무시한다)
+  const cursorCols = [];
+  for (let e = 0; e < erase.length; e++) {
+    const a = Math.floor((erase[e][0] - left) / inv);
+    const b = Math.ceil((erase[e][1] - left) / inv);
+    if (b < 0 || a >= outW) continue;
+    cursorCols.push([Math.max(0, a), Math.min(outW - 1, b)]);
+  }
+
   return {
     width: outW,
     height: outH,
     rgba: out,
-    tintFraction: inside ? tinted / inside : 0
+    tintFraction: inside ? tinted / inside : 0,
+    cursorCols,
+    cursorCount: cursorCols.length
   };
 }
 
@@ -2535,19 +2692,43 @@ function computeMeasureSignature(canon) {
   const norm = Math.sqrt(energy) || 1;
   for (let i = 0; i < data.length; i++) data[i] /= norm;
 
-  return { gw, gh, data, energy };
+  // 고해상도 잉크 격자 (224×72): 숫자 하나 차이처럼 작은 국소 차이를 잡기 위한 비교용.
+  // 행 중앙값을 빼지 않은 '있는 그대로의 잉크 밝기'다.
+  const fine = new Uint8Array(MEASURE_FINE_W * MEASURE_FINE_H);
+  for (let j = 0; j < MEASURE_FINE_H; j++) {
+    const y0 = Math.floor(j * h / MEASURE_FINE_H);
+    const y1 = Math.max(y0 + 1, Math.floor((j + 1) * h / MEASURE_FINE_H));
+    for (let i = 0; i < MEASURE_FINE_W; i++) {
+      const x0 = Math.floor(i * w / MEASURE_FINE_W);
+      const x1 = Math.max(x0 + 1, Math.floor((i + 1) * w / MEASURE_FINE_W));
+      let sum = 0;
+      let count = 0;
+      for (let y = y0; y < y1 && y < h; y++) {
+        for (let x = x0; x < x1 && x < w; x++) {
+          const p = (y * w + x) * 4;
+          sum += 255 - Math.max(rgba[p], rgba[p + 1], rgba[p + 2]);
+          count++;
+        }
+      }
+      fine[j * MEASURE_FINE_W + i] = count ? Math.round((sum / count) / 255 * 255) : 0;
+    }
+  }
+
+  return { gw, gh, data, energy, fine };
 }
 
 /**
- * 두 마디 특징의 정규화 상관도(작은 가로·세로 밀림 허용). 1에 가까울수록 같은 마디.
+ * 두 마디 특징의 최적 일치 위치(작은 가로·세로 밀림 허용)와 정규화 상관도.
+ * 1에 가까울수록 같은 마디. 일치하는 위치가 없으면 null.
  */
-function measureSimilarity(sigA, sigB) {
-  if (!sigA || !sigB) return -1;
+function measureBestShift(sigA, sigB) {
+  if (!sigA || !sigB || !sigA.data || !sigB.data) return null;
+
   const gw = sigA.gw;
   const gh = sigA.gh;
   const da = sigA.data;
   const db = sigB.data;
-  let best = -1;
+  let best = { ncc: -1, dx: 0, dy: 0 };
 
   for (let dy = -2; dy <= 2; dy++) {
     const yStart = Math.max(0, -dy);
@@ -2576,96 +2757,389 @@ function measureSimilarity(sigA, sigB) {
       const denom = Math.sqrt(na * nb);
       if (denom < 1e-9) continue;
       const ncc = dot / denom;
-      if (ncc > best) best = ncc;
+      if (ncc > best.ncc) best = { ncc, dx, dy };
     }
   }
 
-  return best;
+  return best.ncc > -1 ? best : null;
 }
 
 /**
- * 프레임별 마디 목록(frameLists: [[measure...], ...], 시간 순서)을 이어 붙여
- * 전체 고유 마디 순서를 만든다.
- * - 앞선 마디와 겹치는 부분(중복 마디)은 건너뛰고,
- * - 같은 마디의 사본이 여러 개면 재생 하이라이트가 적은(깨끗한) 사본을 남긴다.
+ * 두 마디 특징의 정규화 상관도(작은 가로·세로 밀림 허용). 1에 가까울수록 같은 마디.
+ */
+function measureSimilarity(sigA, sigB) {
+  const best = measureBestShift(sigA, sigB);
+  return best ? best.ncc : -1;
+}
+
+/**
+ * 고해상도 잉크 격자(224×72)를 작은 블록(4×4)으로 나눠 국소 차이를 비교한다.
+ * - maxBlock: 가장 많이 다른 블록의 상대 차이 (숫자 하나가 다르면 그 블록만 크게 튄다)
+ * - meanBlock/ratio: 전체 평균 대비 튀는 정도. 프레임 잡음은 넓게 퍼지고,
+ *   진짜 다른 내용은 한곳에 집중되므로 ratio가 커진다.
+ * - l1: 전체 잉크 차이 비율
+ * 재생 커서를 지운 열(cursorCols)은 비교에서 뺐다.
+ */
+function measureBlockStats(canonA, canonB, dx, dy) {
+  const fa = canonA.signature.fine;
+  const fb = canonB.signature.fine;
+  const fw = MEASURE_FINE_W;
+  const fh = MEASURE_FINE_H;
+  const block = MEASURE_FINE_BLOCK;
+  const maskA = Array.isArray(canonA.cursorCols) ? canonA.cursorCols : [];
+  const maskB = Array.isArray(canonB.cursorCols) ? canonB.cursorCols : [];
+  const scaleA = (canonA.width || fw) / fw;
+  const scaleB = (canonB.width || fw) / fw;
+
+  const masked = (mask, col, scale) => {
+    for (let i = 0; i < mask.length; i++) {
+      if (col >= (mask[i][0] - 3) / scale && col <= (mask[i][1] + 3) / scale) return true;
+    }
+    return false;
+  };
+
+  let maxBlock = 0;
+  let sumD = 0;
+  let blocks = 0;
+  let sumAbs = 0;
+  let sumMax = 0;
+
+  for (let by = 0; by < fh; by += block) {
+    for (let bx = 0; bx < fw; bx += block) {
+      let sa = 0;
+      let sm = 0;
+      let n = 0;
+
+      for (let y = by; y < by + block && y < fh; y++) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= fh) continue;
+
+        for (let x = bx; x < bx + block && x < fw; x++) {
+          const xx = x + dx;
+          if (xx < 0 || xx >= fw) continue;
+          if (masked(maskA, x, scaleA) || masked(maskB, xx, scaleB)) continue;
+
+          const va = fa[y * fw + x] / 255;
+          const vb = fb[yy * fw + xx] / 255;
+          sa += Math.abs(va - vb);
+          sm += Math.max(va, vb);
+          n++;
+        }
+      }
+
+      if (!n) continue;
+      sumAbs += sa;
+      sumMax += sm;
+
+      if (sm < 0.25) continue;
+
+      const d = sa / sm;
+      blocks++;
+      sumD += d;
+      if (d > maxBlock) maxBlock = d;
+    }
+  }
+
+  const mean = blocks > 0 ? sumD / blocks : 0;
+
+  return {
+    maxBlock,
+    mean,
+    ratio: maxBlock / Math.max(0.004, mean),
+    l1: sumMax > 0 ? sumAbs / sumMax : 0,
+    blocks
+  };
+}
+
+/**
+ * 두 마디가 '같은 마디'인지 엄격하게 판정한다.
+ * 상관도(NCC) + 잉크 픽셀 차이(L1) + 국소 구조 차이(maxBlock·ratio) + 폭 일치를 모두 본다.
+ * → 비슷하지만 프렛 숫자 하나만 다른 마디를 같은 마디로 착각하지 않는다.
+ */
+function measuresMatch(canonA, canonB, options) {
+  const fail = reason => ({ ok: false, reason, ncc: 0, l1: 1, maxBlock: 1, ratio: 99 });
+
+  if (!canonA || !canonB || !canonA.signature || !canonB.signature) {
+    return fail("no-signature");
+  }
+
+  const sa = canonA.signature;
+  const sb = canonB.signature;
+
+  if (!sa.fine || !sb.fine || sa.fine.length !== MEASURE_FINE_W * MEASURE_FINE_H || sb.fine.length !== MEASURE_FINE_W * MEASURE_FINE_H) {
+    return fail("no-fine");
+  }
+
+  const opts = Object.assign({}, MEASURE_MATCH_DEFAULTS, options || {});
+  const wA = canonA.width || 0;
+  const wB = canonB.width || 0;
+  const wTol = Math.max(opts.widthToleranceMin, Math.max(wA, wB) * opts.widthTolerance);
+
+  if (Math.abs(wA - wB) > wTol) return fail("width");
+
+  const blankA = sa.energy < opts.blankEnergy;
+  const blankB = sb.energy < opts.blankEnergy;
+
+  if (blankA !== blankB) return fail("blank-mismatch");
+
+  const shift = measureBestShift(sa, sb);
+  if (!shift) return fail("no-shift");
+
+  let best = null;
+
+  for (let oy = -1; oy <= 1; oy++) {
+    for (let ox = -1; ox <= 1; ox++) {
+      const st = measureBlockStats(canonA, canonB, shift.dx * 2 + ox, shift.dy * 2 + oy);
+      const score = st.maxBlock + st.l1 * 0.5;
+      if (!best || score < best.score) best = Object.assign({ score }, st);
+    }
+  }
+
+  if (blankA && blankB) {
+    // 둘 다 거의 빈 마디: 상관도가 불안정하므로 실제 픽셀 차이만으로 비교
+    const ok = best.l1 <= opts.blankL1Max && best.maxBlock <= opts.blankBlockMax;
+    return Object.assign({ ok, reason: ok ? "match-blank" : "blank-diff", ncc: shift.ncc }, best);
+  }
+
+  if (shift.ncc < opts.nccThreshold) {
+    return Object.assign(fail("ncc"), { ncc: shift.ncc });
+  }
+
+  const ok =
+    best.l1 <= opts.l1Max &&
+    best.maxBlock <= opts.maxBlockMax &&
+    best.ratio <= opts.ratioMax;
+
+  return Object.assign({ ok, reason: ok ? "match" : "local-diff", ncc: shift.ncc }, best);
+}
+
+// 마디 하나가 하이라이트된 정도(재생 위치 추정용)
+function measureHighlightIndex(list) {
+  let index = -1;
+  let best = 0;
+
+  for (let i = 0; i < list.length; i++) {
+    const t = Number.isFinite(list[i].tintFraction) ? list[i].tintFraction : 0;
+    if (t > best) { best = t; index = i; }
+  }
+
+  return best >= 0.15 ? index : -1;
+}
+
+function measureCursorCount(measure) {
+  if (Number.isFinite(measure.cursorCount)) return measure.cursorCount;
+  if (Array.isArray(measure.cursorCols)) return measure.cursorCols.length;
+  return 0;
+}
+
+/**
+ * 프레임별 마디 목록(frameLists: [[measure...], ...], 시간 순서)을 안전하게 이어 붙여
+ * 전체 마디 순서를 만든다.
+ *
+ * 핵심 원칙: '전역 중복 제거'를 하지 않는다. 다른 시간대에 다시 나오는 반복 마디는 절대 지우지 않는다.
+ *  1) 같은 화면(직전 프레임과 마디 1:1 일치, 하이라이트만 이동): 새로 추가하지 않고
+ *     하이라이트·커서가 가장 적은 깨끗한 사본으로 제자리 교체(in-place upgrade)만 한다.
+ *     단, 재생 위치가 뒤로 되돌아간 경우(1절→2절 반복 등)는 새로운 반복 구간으로 보고 전부 추가한다.
+ *  2) 스크롤 겹침: 직전 프레임 tail과 현재 프레임 head가 겹치는 최장 k개 마디만 합치고
+ *     나머지는 순서대로 추가한다.
+ *  3) 화면 전환(페이지 넘김 등): 겹침이 없으면 반복 마디가 포함돼 있어도 현재 프레임의
+ *     모든 마디를 순서대로 추가한다.
  */
 function assembleMeasureSequence(frameLists, options) {
-  const opts = Object.assign({ duplicateThreshold: MEASURE_DUPLICATE_THRESHOLD }, options || {});
+  const opts = Object.assign({
+    duplicateThreshold: MEASURE_DUPLICATE_THRESHOLD,
+    nccThreshold: MEASURE_MATCH_DEFAULTS.nccThreshold,
+    l1Max: MEASURE_MATCH_DEFAULTS.l1Max,
+    maxBlockMax: MEASURE_MATCH_DEFAULTS.maxBlockMax,
+    ratioMax: MEASURE_MATCH_DEFAULTS.ratioMax,
+    mergeSameScreen: true,
+    mergeOverlap: true,
+    preserveRepeats: true,
+    keepAll: false
+  }, options || {});
+
+  const matchOpts = {
+    nccThreshold: opts.nccThreshold,
+    l1Max: opts.l1Max,
+    maxBlockMax: opts.maxBlockMax,
+    ratioMax: opts.ratioMax
+  };
+
   const slots = [];
+  let prevList = null;
+  let prevSlotRefs = null;
+  let prevHighlight = -1;
+
   const stats = {
     frames: frameLists.length,
     framesWithMeasures: 0,
     emptyFrames: 0,
     duplicateFrames: 0,
     duplicatesRemoved: 0,
+    sameScreenMergedFrames: 0,
+    sameScreenMergedMeasures: 0,
+    overlapMergedFrames: 0,
+    overlapMergedMeasures: 0,
+    screenChanges: 0,
+    newMeasuresAdded: 0,
+    totalFrameMeasures: 0,
     cleanerCopiesUsed: 0,
     uniqueMeasures: 0,
     cleanedHighlightMeasures: 0
   };
 
-  const isMatch = (a, b) => {
-    const ea = a.signature.energy;
-    const eb = b.signature.energy;
-
-    if (ea < MEASURE_BLANK_ENERGY && eb < MEASURE_BLANK_ENERGY) return true;
-    if (ea < MEASURE_BLANK_ENERGY || eb < MEASURE_BLANK_ENERGY) return false;
-
-    return measureSimilarity(a.signature, b.signature) >= opts.duplicateThreshold;
+  const appendAll = list => {
+    const refs = [];
+    for (const measure of list) {
+      const slot = { measure };
+      slots.push(slot);
+      refs.push(slot);
+      stats.newMeasuresAdded++;
+    }
+    return refs;
   };
 
-  for (const list of frameLists) {
-    if (!list || list.length === 0) {
+  const upgradeSlot = (slot, candidate) => {
+    const cur = slot.measure;
+    const curTint = Number.isFinite(cur.tintFraction) ? cur.tintFraction : 0;
+    const candTint = Number.isFinite(candidate.tintFraction) ? candidate.tintFraction : 0;
+    const tintBetter = candTint < curTint * 0.6 && curTint - candTint >= 0.03;
+    const cursorBetter = candTint <= curTint + 0.01 && measureCursorCount(candidate) < measureCursorCount(cur);
+
+    if (tintBetter || cursorBetter) {
+      slot.measure = candidate;
+      stats.cleanerCopiesUsed++;
+      return true;
+    }
+
+    return false;
+  };
+
+  for (const rawList of frameLists) {
+    const list = Array.isArray(rawList) ? rawList : [];
+
+    if (list.length === 0) {
       stats.emptyFrames++;
       continue;
     }
 
     stats.framesWithMeasures++;
+    stats.totalFrameMeasures += list.length;
 
-    if (slots.length === 0) {
-      for (const m of list) slots.push({ measure: m });
+    if (opts.keepAll || slots.length === 0 || !prevList) {
+      const refs = appendAll(list);
+      stats.screenChanges++;
+      prevList = list;
+      prevSlotRefs = refs;
+      prevHighlight = measureHighlightIndex(list);
       continue;
     }
 
-    // 1) 이미 이어 붙인 끝부분과 이 프레임 앞부분의 최대 겹침 k
-    let bestK = 0;
-    const maxK = Math.min(slots.length, list.length);
+    const curHighlight = measureHighlightIndex(list);
 
-    for (let k = maxK; k >= 1; k--) {
-      let ok = true;
+    // 1) 직전 프레임과 마디 구성이 1:1로 같은가? (하이라이트/커서만 이동한 같은 화면)
+    let allSame = false;
 
-      for (let i = 0; i < k; i++) {
-        const sm = slots[slots.length - k + i].measure;
-        if (!isMatch(sm, list[i])) { ok = false; break; }
-      }
-
-      if (ok) { bestK = k; break; }
-    }
-
-    if (bestK === 0) {
-      // 겹침이 없으면 새 마디 구간으로 이어 붙인다
-      for (const m of list) slots.push({ measure: m });
-      continue;
-    }
-
-    for (let i = 0; i < bestK; i++) {
-      const slot = slots[slots.length - bestK + i];
-      stats.duplicatesRemoved++;
-
-      // 하이라이트가 확실히 적은 깨끗한 사본이 있으면 그것으로 교체
-      const curTint = slot.measure.tintFraction;
-      const candTint = list[i].tintFraction;
-      if (candTint < curTint * 0.6 && curTint - candTint >= 0.03) {
-        slot.measure = list[i];
-        stats.cleanerCopiesUsed++;
+    if (opts.mergeSameScreen && list.length === prevList.length) {
+      allSame = true;
+      for (let i = 0; i < list.length; i++) {
+        if (!measuresMatch(prevList[i], list[i], matchOpts).ok) {
+          allSame = false;
+          break;
+        }
       }
     }
 
-    if (bestK === list.length) {
+    if (allSame) {
+      const restarted =
+        opts.preserveRepeats &&
+        prevHighlight >= 0 &&
+        curHighlight >= 0 &&
+        curHighlight < prevHighlight;
+
+      if (restarted) {
+        // 같은 마디 구성이지만 재생 위치가 처음으로 되돌아감(1절→2절 반복 등)
+        // → 같은 화면의 반복 캡처가 아니라 새 반복 구간으로 보고 모든 마디를 추가한다.
+        const refs = appendAll(list);
+        stats.screenChanges++;
+        prevList = list;
+        prevSlotRefs = refs;
+        prevHighlight = curHighlight;
+        continue;
+      }
+
+      for (let i = 0; i < list.length; i++) {
+        upgradeSlot(prevSlotRefs[i], list[i]);
+        stats.duplicatesRemoved++;
+        stats.sameScreenMergedMeasures++;
+      }
+
       stats.duplicateFrames++;
+      stats.sameScreenMergedFrames++;
+      prevList = list;
+      if (curHighlight >= 0) prevHighlight = curHighlight;
       continue;
     }
 
-    for (let i = bestK; i < list.length; i++) slots.push({ measure: list[i] });
+    // 2) 스크롤 겹침: 직전 프레임 tail과 현재 프레임 head의 최장 일치 k
+    let bestK = 0;
+
+    if (opts.mergeOverlap) {
+      const maxK = Math.min(prevList.length, list.length);
+
+      for (let k = maxK; k >= 1; k--) {
+        let ok = true;
+
+        for (let i = 0; i < k; i++) {
+          if (!measuresMatch(prevList[prevList.length - k + i], list[i], matchOpts).ok) {
+            ok = false;
+            break;
+          }
+        }
+
+        if (ok) { bestK = k; break; }
+      }
+    }
+
+    if (bestK >= 1) {
+      const refs = [];
+
+      for (let i = 0; i < bestK; i++) {
+        const slot = prevSlotRefs[prevList.length - bestK + i];
+        upgradeSlot(slot, list[i]);
+        stats.duplicatesRemoved++;
+        stats.overlapMergedMeasures++;
+        refs.push(slot);
+      }
+
+      if (bestK < list.length) {
+        stats.overlapMergedFrames++;
+        for (let i = bestK; i < list.length; i++) {
+          const slot = { measure: list[i] };
+          slots.push(slot);
+          refs.push(slot);
+          stats.newMeasuresAdded++;
+        }
+      } else {
+        // 현재 프레임 전체가 직전 프레임 안에 이미 들어 있음(스크롤 되돌림 등)
+        stats.duplicateFrames++;
+      }
+
+      prevList = list;
+      prevSlotRefs = refs;
+      if (curHighlight >= 0) prevHighlight = curHighlight;
+      continue;
+    }
+
+    // 3) 화면이 통째로 바뀜(페이지 넘김 등): 반복 마디가 있어도 전부 순서대로 추가
+    {
+      const refs = appendAll(list);
+      stats.screenChanges++;
+      prevList = list;
+      prevSlotRefs = refs;
+      prevHighlight = curHighlight;
+      continue;
+    }
   }
 
   stats.uniqueMeasures = slots.length;
@@ -2977,8 +3451,9 @@ function updateMeasureDetectUI() {
 
   const st = detectInfo.stats || {};
   const parts = [
-    `가로 마디 연결: 이미지 ${detectInfo.framesAnalyzed}장 중 ${st.framesWithMeasures || 0}장에서 마디 추출`,
+    `가로 마디 연결: 캡처 이미지 ${detectInfo.framesAnalyzed}장 중 ${st.framesWithMeasures || 0}장에서 마디 인식 (인식된 마디 총 ${st.totalFrameMeasures || 0}개)`,
     `고유 마디 ${detectInfo.uniqueMeasures}개 (중복 마디 ${st.duplicatesRemoved || 0}개 제거 · 중복 프레임 ${st.duplicateFrames || 0}장 건너뜀)`,
+    `같은 화면 반복 ${st.sameScreenMergedFrames || 0}장 합침(마디 ${st.sameScreenMergedMeasures || 0}개) · 스크롤 겹침 마디 ${st.overlapMergedMeasures || 0}개 합침 · 화면 전환 ${st.screenChanges || 0}번 새로 추가`,
     `재생 하이라이트 정리 ${st.cleanedHighlightMeasures || 0}개`,
     `한 줄 4마디 × 한 페이지 ${perPage}줄 → ${pageCount}페이지`
   ];
@@ -3270,6 +3745,25 @@ autoSplitCheckbox.addEventListener("change", () => {
 
 if (cleanHighlightCheckbox) {
   cleanHighlightCheckbox.addEventListener("change", () => {
+    if (isStitching) return;
+    if (resultMode === "measures" && measureResult) {
+      stitchImages().catch(error => console.error(error));
+    }
+  });
+}
+
+// 겹침·반복 판정 강도 / 모든 프레임 그대로 추가 옵션 변경 시 가로 마디 연결을 다시 실행
+if (mergeStrictnessSelect) {
+  mergeStrictnessSelect.addEventListener("change", () => {
+    if (isStitching) return;
+    if (resultMode === "measures" && measureResult) {
+      stitchImages().catch(error => console.error(error));
+    }
+  });
+}
+
+if (keepAllFramesCheckbox) {
+  keepAllFramesCheckbox.addEventListener("change", () => {
     if (isStitching) return;
     if (resultMode === "measures" && measureResult) {
       stitchImages().catch(error => console.error(error));
