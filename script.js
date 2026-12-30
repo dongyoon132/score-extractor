@@ -431,6 +431,12 @@ function compareFrames(a, b) {
  *  3) 스크롤처럼 계속 변하는 동안에도 motionSaveInterval 마다 중간 장면을 저장해
  *     '잠깐 지나가는 마디'를 통째로 건너뛰지 않는다.
  *  4) 아주 천천히 밀리는 화면도 마지막 저장본과의 누적 차이(driftThreshold)로 감지한다.
+ *  5) 빠른 점프 스크롤(한 샘플 사이에 잉크 프로필이 fastChangeThreshold 이상 바뀜)은
+ *     burstSaveInterval 마다 중간 장면을 저장한다. 실제 악보 영상은 마디가 바뀔 때마다
+ *     화면이 0.3~0.5초 사이에 빠르게 미끄러지는데, 스크롤 전후 화면만 저장하면 그 사이에
+ *     화면 양끝에만 걸쳐 잘린 마디가 어느 화면에도 온전히 보이지 않아 통째로 빠진다.
+ *     밝은 종이 화면(fastScrollMinBrightness 이상)일 때만 저장해, 페이드 인/아웃으로
+ *     화면 전체가 어두워지거나 밝아지는 구간을 스크롤로 오인하지 않는다.
  */
 function createCaptureSampler(options) {
   const opts = Object.assign({
@@ -440,7 +446,10 @@ function createCaptureSampler(options) {
     stableRequired: 0.35,
     minSaveInterval: 0.3,
     motionSaveInterval: 0.7,
-    minSaveDifference: 2.0
+    minSaveDifference: 2.0,
+    fastChangeThreshold: 3.0,
+    burstSaveInterval: 0.05,
+    fastScrollMinBrightness: 180
   }, options || {});
 
   let prevProfile = null;
@@ -452,6 +461,14 @@ function createCaptureSampler(options) {
   function save(time, profile) {
     lastSavedProfile = profile;
     lastSavedTime = time;
+  }
+
+  // 잉크 프로필(32×32 잉크 밝기)의 평균 밝기 — 종이(밝은 화면)인지 판별
+  function profileBrightness(profile) {
+    if (!profile || !profile.length) return 0;
+    let sum = 0;
+    for (let i = 0; i < profile.length; i++) sum += profile[i];
+    return sum / profile.length;
   }
 
   function push(time, profile) {
@@ -479,6 +496,18 @@ function createCaptureSampler(options) {
     if (changed && d >= opts.bigChangeThreshold && sinceSaved >= opts.minSaveInterval && drift >= opts.minSaveDifference) {
       save(time, profile);
       return { save: true, reason: "big-change" };
+    }
+
+    // 빠른 점프 스크롤: 화면이 한 샘플 사이에 크게 움직이면 짧은 간격으로 중간 장면을
+    // 계속 저장해, 스크롤 사이에 양끝으로만 스쳐 잘린 마디가 빠지지 않게 한다.
+    if (
+      d >= opts.fastChangeThreshold &&
+      sinceSaved >= opts.burstSaveInterval &&
+      drift >= opts.minSaveDifference &&
+      profileBrightness(profile) >= opts.fastScrollMinBrightness
+    ) {
+      save(time, profile);
+      return { save: true, reason: "fast-scroll" };
     }
 
     if (pending && quiet >= opts.stableRequired) {
@@ -618,7 +647,10 @@ async function analyzeVideo() {
       stableRequired: 0.35,
       minSaveInterval: 0.3,
       motionSaveInterval: 0.7,
-      minSaveDifference: 2.0
+      minSaveDifference: 2.0,
+      fastChangeThreshold: 3.0,
+      burstSaveInterval: 0.05,
+      fastScrollMinBrightness: 180
     });
 
     let sampling = true;
@@ -670,7 +702,9 @@ async function analyzeVideo() {
           : video.currentTime;
         const clock = Date.now();
 
-        if (clock - lastSampleAt >= 40) {
+        // 24~30fps 영상의 모든 프레임을 샘플링하도록 간격을 30ms 로 둔다
+        // (40ms 면 24fps 프레임 간격 41.7ms 와 거의 같아 시계 흔들림에 한 프레임씩 건너뛴다).
+        if (clock - lastSampleAt >= 30) {
           lastSampleAt = clock;
           processCurrentFrame(mediaTime);
         }
@@ -1603,7 +1637,7 @@ const MEASURE_MATCH_PRESETS = {
 };
 
 // 겹침(fuzzy) 판정에서 '노이즈 한 마디'에게 허용하는 완화 기준의 상한
-const MEASURE_RELAXED_CAPS = { l1Max: 0.16, maxBlockMax: 0.40, ratioMax: 55, strongMax: 10 };
+const MEASURE_RELAXED_CAPS = { l1Max: 0.16, maxBlockMax: 0.50, ratioMax: 55, strongMax: 10 };
 
 function detectClamp(value, lo, hi) {
   return Math.max(lo, Math.min(hi, value));
@@ -2094,19 +2128,34 @@ function analyzeScorePixels(width, height, rgba, options) {
 
     const coverage = new Float32Array(width);
     const strength = new Float32Array(width);
+    // 같은 열에서 세로로 '끊김 없이' 이어진 잉크의 최장 길이.
+    // 진짜 마디선은 오선 위~아래를 한 줄로 끊김 없이 지나가지만, 여러 줄에 걸쳐 세로로 쌓인
+    // 프렛 숫자 열(예: 여러 줄을 한번에 뜯는 코드의 0·3·0·0·2·3 세로 열)은 칸칸이 끊겨 있어
+    // 전체 면적(coverage)만 보면 마디선처럼 보일 수 있다 → 끊김 없는 길이로 구분한다.
+    const verticalRun = new Float32Array(width);
 
     for (let x = 0; x < width; x++) {
       if (ignoreCol[x]) continue;
       let c = 0;
       let st = 0;
+      let run = 0;
+      let bestRun = 0;
       for (const range of rowRanges) {
         for (let yy = range[0]; yy <= range[1]; yy++) {
-          c += bin[yy * width + x];
+          const on = bin[yy * width + x];
+          c += on;
           st += dark[yy * width + x];
+          if (on) {
+            run++;
+            if (run > bestRun) bestRun = run;
+          } else {
+            run = 0;
+          }
         }
       }
       coverage[x] = c / spanRows;
       strength[x] = st / spanRows;
+      verticalRun[x] = bestRun;
     }
 
     const sensitivity = Number.isFinite(opts.sensitivity)
@@ -2121,16 +2170,17 @@ function analyzeScorePixels(width, height, rgba, options) {
     const overshootLimit = Math.max(3, Math.round(s * 1.05));
     const maxBarThick = Math.max(4, Math.round(s * 1.3));
     const clusterGap = Math.max(2, Math.round(s * 0.55));
+    const runTh = spanRows * 0.7;
 
-    // 1) 잉크가 진하고 세로로 꽉 찬 '핵심 기둥' 열
+    // 1) 잉크가 진하고 세로로 꼭 찬 '핵심 기중' 열 (끊김 없이 이어진 길이도 확인)
     const coreRuns = [];
     let cx = 0;
 
     while (cx < width) {
-      if (!(coverage[cx] >= covTh && strength[cx] >= barMinStrength)) { cx++; continue; }
+      if (!(coverage[cx] >= covTh && strength[cx] >= barMinStrength && verticalRun[cx] >= runTh)) { cx++; continue; }
 
       let x1 = cx;
-      while (x1 < width && coverage[x1] >= covTh && strength[x1] >= barMinStrength) x1++;
+      while (x1 < width && coverage[x1] >= covTh && strength[x1] >= barMinStrength && verticalRun[x1] >= runTh) x1++;
 
       if (x1 - cx <= maxBarThick) coreRuns.push({ left: cx, right: x1 - 1 });
       cx = x1;
@@ -2256,7 +2306,17 @@ function analyzeScorePixels(width, height, rgba, options) {
     const firstX = startCluster ? startCluster.coreRight + 1 : contentLeft;
     const boundaries = [{ x: firstX, closed: leftClosed0 }];
 
-    for (const cut of cuts) boundaries.push({ x: cut.coreRight + 1, closed: true });
+    // 오른쪽 프레임 가장자리에서 오선 잉크가 잘려 나간 프레임(스크롤 도중·정착 직전 프레임)에서는
+    // 가장자리에 붙은 마지막 세로줄이 프레임 밖으로 이어지는 마디선 조각일 수 있다.
+    // 그런 세로줄을 닫는 마디선으로 치면 잘린 마디(끝 마디선이 프레임 밖으로 잘린 사본)가
+    // '완성 마디'로 오인돼 전체 마디의 기준 사본이 된다.
+    const rightEdgeCut = contentRight >= width - 2;
+
+    for (let ci = 0; ci < cuts.length; ci++) {
+      const cut = cuts[ci];
+      const edgeCut = rightEdgeCut && ci === cuts.length - 1 && cut.coreRight + 1 >= width - 4;
+      boundaries.push({ x: cut.coreRight + 1, closed: !edgeCut });
+    }
     boundaries.push({ x: contentRight + 1, closed: false });
 
     const segments = [];
@@ -3029,7 +3089,7 @@ function measureSampleFine(g, validRows, x, y, fx, fy) {
 function measureRelaxedThresholds(opts) {
   return {
     l1Max: Math.min(MEASURE_RELAXED_CAPS.l1Max, opts.l1Max * 1.8),
-    maxBlockMax: Math.min(MEASURE_RELAXED_CAPS.maxBlockMax, opts.maxBlockMax * 1.12),
+    maxBlockMax: Math.min(MEASURE_RELAXED_CAPS.maxBlockMax, opts.maxBlockMax * 1.4),
     ratioMax: Math.min(MEASURE_RELAXED_CAPS.ratioMax, opts.ratioMax * 1.4),
     strongMax: Math.max(opts.strongMax, Math.min(MEASURE_RELAXED_CAPS.strongMax, Math.round(opts.strongMax * 2.5)))
   };
@@ -3641,9 +3701,14 @@ function assembleMeasureSequence(frameLists, options) {
     const k = ov.k;
     const n = list.length;
     const mergedRefs = [];
+    const mergedRefList = [];
 
     for (let i = 0; i < k; i++) {
+      const prevRef = prevList[prevList.length - k + i];
       const slot = prevRefs[prevList.length - k + i];
+      // 다음 비교 기준은 '방금 프레임과 일치한 최신 사본'으로 갱신한다
+      // (인쇄용 사본 slot.measure 는 깨끗한 사본 그대로 유지)
+      mergedRefList.push(levelOf(prevRef, list[i]) >= 1 ? list[i] : prevRef);
       upgradeSlot(slot, list[i]);
       stats.duplicatesRemoved++;
       stats.overlapMergedMeasures++;
@@ -3660,6 +3725,7 @@ function assembleMeasureSequence(frameLists, options) {
         const slot = { measure: list[i] };
         slots.push(slot);
         mergedRefs.push(slot);
+        mergedRefList.push(list[i]);
         stats.newMeasuresAdded++;
       }
     } else {
@@ -3670,7 +3736,7 @@ function assembleMeasureSequence(frameLists, options) {
     const mappedMax = runObj.viewMaxHighlight >= k ? runObj.viewMaxHighlight - k : -1;
     const newMax = Math.max(curHl, mappedMax);
     run = {
-      list: mergedRefs.map(ref => ref.measure),
+      list: mergedRefList,
       refs: mergedRefs,
       viewMaxHighlight: newMax,
       prevHighlight: curHl >= 0 ? curHl : newMax
@@ -3728,8 +3794,11 @@ function assembleMeasureSequence(frameLists, options) {
         stats.duplicateFrames++;
         stats.sameScreenMergedFrames++;
         if (chk.fuzzy) stats.fuzzySameScreenFrames++;
-        // 다음 비교 기준: 확실히 일치한 마디는 슬롯의 깨끗한 사본으로 갱신, 노이즈 의심 마디는 기존 기준 유지
-        for (let i = 0; i < n; i++) if (chk.levels[i] === 2) runList[i] = run.refs[i].measure;
+        // 다음 비교 기준: 방금 프레임과 일치한 마디(일치 또는 노이즈 의심)는 '가장 최근 사본'을 기준으로 삼는다.
+        // 인쇄용 사본(slot.measure)은 하이라이트·커서가 적은 깨끗한 사본을 그대로 유지하지만,
+        // 비교 기준까지 오래된 사본으로 두면 프레임마다 조금씩 다른 서브픽셀 렌더링·마디선 검출 오차 때문에
+        // 같은 마디를 다른 마디로 오인해 중복 마디가 생긴다(실제 Off My Face 영상에서 확인).
+        for (let i = 0; i < n; i++) if (chk.levels[i] >= 1) runList[i] = list[i];
         if (curHl >= 0) {
           run.prevHighlight = curHl;
           if (curHl > run.viewMaxHighlight) run.viewMaxHighlight = curHl;
