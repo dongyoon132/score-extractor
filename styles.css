@@ -608,7 +608,10 @@ button:disabled {
   aspect-ratio: 210 / 297;
   background: #fff;
   color: #111;
-  padding: 6% 6% 4%;
+  /* 페이지 여백은 자식 요소의 % 패딩으로 준다.
+     (.pdf-page 에 % 패딩을 주면 부모 .pdf-preview 폭 기준이라 화면에서 여백이 2배로 커졌다)
+     화면 미리보기 여백 3.8% = 인쇄 @page 여백 8mm / 210mm 와 같아 미리보기와 인쇄가 일치한다. */
+  padding: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -622,7 +625,7 @@ button:disabled {
   display: flex;
   align-items: flex-end;
   justify-content: center;
-  padding-bottom: 2%;
+  padding: 3.2% 3.8% 1.4%;
 }
 
 .sheet-title {
@@ -640,7 +643,7 @@ button:disabled {
   display: flex;
   flex-direction: column;
   gap: 1.8%;
-  padding: 1.5% 0;
+  padding: 1.2% 3.8%;
 }
 
 .sheet-line {
@@ -667,6 +670,7 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: 0.8% 3.8% 2.2%;
   color: #555;
   font-size: clamp(9px, 2.2vw, 11px);
 }
@@ -738,10 +742,12 @@ footer {
   }
 }
 
-/* 인쇄: A4 세로 (210 × 297mm), 여백 12mm → 인쇄 영역 186 × 273mm */
+/* 인쇄: A4 세로 (210 × 297mm), 여백 8mm → 인쇄 영역 194 × 281mm.
+   .pdf-page 는 폭 100% 로 두어 브라우저가 실제로 잡아 주는 인쇄 폭에 항상 맞춘다(넘침·잘림 방지).
+   @page 여백이 무시되고 기본 여백(약 12.7mm → 184.6mm)이 적용돼도 꽤 잘 들어간다. */
 @page {
   size: A4 portrait;
-  margin: 12mm;
+  margin: 8mm;
 }
 
 @media print {
@@ -792,8 +798,9 @@ footer {
   }
 
   .pdf-page {
-    /* @page 여백 12mm 적용 시 인쇄 영역 186×273mm → 반올림·브라우저 기본 여백(12.7mm)에도 넘치지 않게 약간 여유 */
-    width: 184mm;
+    /* 인쇄 영역(기본 여백 8mm → 194×281mm, 최악 기본 여백 12.7mm → 184.6×271.6mm) 안에
+       항상 들어가도록 폭은 100%, 높이는 268mm 고정 */
+    width: 100%;
     height: 268mm;
     max-width: none;
     aspect-ratio: auto;
@@ -815,7 +822,7 @@ footer {
 
   .sheet-header {
     min-height: 12mm;
-    padding-bottom: 2mm;
+    padding: 0 0 2mm;
   }
 
   .sheet-title {
@@ -829,6 +836,7 @@ footer {
 
   .sheet-footer {
     min-height: 6mm;
+    padding: 0;
     font-size: 9pt;
   }
 }

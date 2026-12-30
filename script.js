@@ -29,6 +29,7 @@ const autoSplitCheckbox = document.getElementById("autoSplit");
 const cleanHighlightCheckbox = document.getElementById("cleanHighlight");
 const mergeStrictnessSelect = document.getElementById("mergeStrictness");
 const keepAllFramesCheckbox = document.getElementById("keepAllFrames");
+const toneSelect = document.getElementById("toneSelect");
 const redetectButton = document.getElementById("redetectButton");
 const detectBadge = document.getElementById("detectBadge");
 const detectSummary = document.getElementById("detectSummary");
@@ -4337,9 +4338,129 @@ function updateDetectUI() {
   });
 }
 
+/* --- 최종 A4 렌더 화질 보정: 악보 진하기 (검출·비교에는 사용하지 않음) ---
+ * 가로 마디 줄 이미지는 영상에서 잘라 표준 크기로 다시 그린 것이라 가는 오선·마디선·
+ * 프렛 숫자 테두리가 회색으로 옅게 남는다. A4 미리보기·인쇄에 넣을 때만 밝기 레벨 커브로
+ * 잉크를 진하게 만든다. 검출·마디 분할·중복 제거 결과(픽셀 데이터)는 건드리지 않는다.
+ *   v >= white  → 255 (순백 #FFFFFF 유지, 배경 얼룩 없음)
+ *   v <= black  → 0
+ *   그 사이    → ((v - black) / (white - black)) ^ gamma
+ * gamma > 1 일수록 중간 회색(안티앨리어싱)이 어두워져 가는 선이 또렷해진다.
+ */
+const SHEET_TONE_PRESETS = {
+  normal:  { gamma: 1,   white: 230, black: 10 },  // 보정 없음 (원본 그대로)
+  bold:    { gamma: 2.9, white: 230, black: 10 },  // 기본: 진하게
+  boldest: { gamma: 4.3, white: 230, black: 10 }   // 아주 진하게
+};
+const SHEET_TONE_DEFAULT = "bold";
+const sheetToneCache = new WeakMap();   // 원본 canvas → Map(toneKey → dataURL)
+
+function getSheetTone() {
+  const key = toneSelect ? toneSelect.value : SHEET_TONE_DEFAULT;
+  return SHEET_TONE_PRESETS[key] ? key : SHEET_TONE_DEFAULT;
+}
+
+function buildSheetToneLUT(preset) {
+  const lut = new Uint8ClampedArray(256);
+
+  if (!preset || preset.gamma <= 1) {
+    for (let v = 0; v < 256; v++) lut[v] = v;
+    return lut;
+  }
+
+  const range = Math.max(1, preset.white - preset.black);
+
+  for (let v = 0; v < 256; v++) {
+    if (v >= preset.white) { lut[v] = 255; continue; }
+    const x = (v - preset.black) / range;
+    lut[v] = x <= 0 ? 0 : Math.round(255 * Math.pow(x, preset.gamma));
+  }
+
+  return lut;
+}
+
+// 원본 줄 canvas는 그대로 두고, 잉크 밝기만 밝기 커브로 진하게 만든 새 canvas를 돌려준다.
+// 흰 종이가 아닌 색깔 픽셀(재생 하이라이트 등 원본 색)은 건드리지 않는다.
+function applySheetTone(sourceCanvas, toneKey) {
+  const preset = SHEET_TONE_PRESETS[toneKey];
+  if (!preset || preset.gamma <= 1) return sourceCanvas;
+
+  const w = sourceCanvas.width;
+  const h = sourceCanvas.height;
+  if (!w || !h) return sourceCanvas;
+
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (
+    !ctx ||
+    typeof ctx.drawImage !== "function" ||
+    typeof ctx.getImageData !== "function" ||
+    typeof ctx.putImageData !== "function"
+  ) {
+    return sourceCanvas;
+  }
+
+  ctx.drawImage(sourceCanvas, 0, 0);
+
+  let image;
+  try {
+    image = ctx.getImageData(0, 0, w, h);
+  } catch (error) {
+    return sourceCanvas;
+  }
+
+  const data = image.data;
+  const lut = buildSheetToneLUT(preset);
+
+  for (let p = 0; p < data.length; p += 4) {
+    const r = data[p];
+    const g = data[p + 1];
+    const b = data[p + 2];
+    const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+
+    if (mx - mn > 8) continue;   // 색깔 픽셀은 원본 유지
+
+    const out = lut[mx];
+    data[p] = out;
+    data[p + 1] = out;
+    data[p + 2] = out;
+    data[p + 3] = 255;
+  }
+
+  ctx.putImageData(image, 0, 0);
+  return canvas;
+}
+
+// 미리보기·인쇄용 줄 이미지 URL (같은 canvas·같은 진하기는 한 번만 계산)
+function getSheetRenderURL(sourceCanvas, toneKey) {
+  const preset = SHEET_TONE_PRESETS[toneKey];
+  if (!preset || preset.gamma <= 1) return getCanvasURL(sourceCanvas);
+
+  let byTone = sheetToneCache.get(sourceCanvas);
+  if (byTone && byTone.has(toneKey)) return byTone.get(toneKey);
+
+  const toned = applySheetTone(sourceCanvas, toneKey);
+  const url = toned === sourceCanvas
+    ? getCanvasURL(sourceCanvas)
+    : toned.toDataURL("image/png");
+
+  if (!byTone) {
+    byTone = new Map();
+    sheetToneCache.set(sourceCanvas, byTone);
+  }
+  byTone.set(toneKey, url);
+
+  return url;
+}
+
 function buildSheetPage(items, pageIndex, totalPages, title) {
   const sheet = document.createElement("div");
   sheet.className = "pdf-page";
+  const tone = getSheetTone();
 
   const header = document.createElement("div");
   header.className = "sheet-header";
@@ -4362,13 +4483,10 @@ function buildSheetPage(items, pageIndex, totalPages, title) {
     img.decoding = "async";
 
     if (item.type === "strip") {
-      img.src = getCanvasURL(item.canvas);
+      img.src = getSheetRenderURL(item.canvas, tone);
       img.alt = `연결된 악보 구간 ${pageIndex + 1}`;
     } else {
-      if (!item.line.dataURL) {
-        item.line.dataURL = getCanvasURL(item.line.canvas);
-      }
-      img.src = item.line.dataURL;
+      img.src = getSheetRenderURL(item.line.canvas, tone);
       img.alt = `악보 ${item.line.order}번째 줄`;
       // 줄마다 같은 음표 크기를 유지하도록 폭을 비율로 지정 (height:auto 유지)
       img.style.width = `${getLineWidthPercent(item.line).toFixed(2)}%`;
@@ -4481,6 +4599,13 @@ linesPerPageSelect.addEventListener("change", () => {
   updateDetectUI();
   renderPDFPreview();
 });
+
+// 악보 진하기는 다시 검출하지 않고 미리보기·인쇄 이미지만 다시 만든다
+if (toneSelect) {
+  toneSelect.addEventListener("change", () => {
+    if (hasSheetResult()) renderPDFPreview();
+  });
+}
 
 layoutModeSelect.addEventListener("change", () => {
   const wanted = getLayoutMode();

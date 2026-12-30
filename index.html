@@ -143,6 +143,7 @@
       <div class="pdf-info">
         <strong>A4 세로 악보</strong>
         <span>가로 TAB 악보 → 마디 단위 분할 · 연속 프레임 겹침만 연결(반복 마디 보존) · 재생 하이라이트 정리 → 한 줄 4마디 · 페이지당 4줄 배치</span>
+        <span>인쇄·미리보기 단계에서 가는 오선·숫자의 회색을 진한 먹색으로 눌러 주는 악보 진하기 보정(보통 / 진하게 / 아주 진하게)이 들어가고, A4 여백 8mm로 종이 가로폭에 꽉 차게 인쇄합니다.</span>
         <span>세로로 스크롤되는 악보는 겹침을 이어 붙여 오선(줄)을 검출하고 4마디씩 분할합니다.</span>
       </div>
 
@@ -189,6 +190,14 @@
               <option value="safe" selected>표준 (반복 마디 모두 보존)</option>
               <option value="strict">엄격 (조금만 달라도 별개 마디)</option>
               <option value="loose">느슨 (흐릿한 영상)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>악보 진하기 (인쇄 화질)</span>
+            <select id="toneSelect">
+              <option value="normal">보통 (원본 그대로)</option>
+              <option value="bold" selected>진하게 (기본)</option>
+              <option value="boldest">아주 진하게</option>
             </select>
           </label>
         </div>
