@@ -700,6 +700,16 @@ footer {
   transition: color 0.15s, border-color 0.15s;
 }
 
+.app-version {
+  color: #8f9099;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  border: 1px solid #33343c;
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+
 .footer-link:hover,
 .footer-link:focus-visible {
   color: #55e0a1;

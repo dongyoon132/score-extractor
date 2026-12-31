@@ -1,5 +1,5 @@
 "use strict";
-/* Score Extractor — Created by Dongyoon Kim (2026) | https://github.com/dongyoon132/score-extractor */
+/* Score Extractor v2026.12.31 — Created by Dongyoon Kim (2026) | https://github.com/dongyoon132/score-extractor */
 
 /* =====================================================================
    1. 요소 참조 및 상태
@@ -424,6 +424,42 @@ function compareFrames(a, b) {
 }
 
 /**
+ * 영상 페이드 인/아웃 프레임 판별 (순수 함수).
+ * 페이드 중에는 화면 내용(마디 배치)은 그대로이고 밝기만 전체적으로
+ * prevProfile 의 s배로 어두워지거나(s<1, 페이드 아웃) 밝아진다(s>1, 페이드 인).
+ *  - shift: 두 프로필의 평균 절대 차이 (화면이 바뀐 정도)
+ *  - scale: prevProfile 에 대한 최소제곱 배율
+ *  - residual: scale 배로 맞춘 뒤 남는 차이 (내용 변화가 아니면 거의 0)
+ * 내용이 실제로 바뀌면(스크롤·페이지 전환·하이라이트 이동) residual 이 shift 만큼 커진다.
+ * 밝기가 거의 그대로(scale ≈ 1)면 페이드가 아니므로 null.
+ */
+function measureFadeScale(prevProfile, profile) {
+  if (!prevProfile || !profile || prevProfile.length !== profile.length || !prevProfile.length) return null;
+  let dotPC = 0;
+  let dotPP = 0;
+  for (let i = 0; i < prevProfile.length; i++) {
+    dotPC += prevProfile[i] * profile[i];
+    dotPP += prevProfile[i] * prevProfile[i];
+  }
+  if (dotPP < 1e-6) return null;
+  const scale = dotPC / dotPP;
+  if (scale < 0 || Math.abs(scale - 1) < 0.015) return null;
+  let shift = 0;
+  let residual = 0;
+  for (let i = 0; i < prevProfile.length; i++) {
+    const p = prevProfile[i];
+    const q = profile[i];
+    shift += Math.abs(q - p);
+    residual += Math.abs(q - scale * p);
+  }
+  shift /= prevProfile.length;
+  residual /= prevProfile.length;
+  if (shift < 1.5) return null;
+  if (residual > Math.max(1.2, shift * 0.35)) return null;
+  return { scale, shift, residual };
+}
+
+/**
  * 자동 캡처 판정 상태 기계 (순수 함수 — DOM·비디오 접근 없음, 단위 테스트 가능).
  *
  * 프레임마다 잉크 밝기 프로필 차이를 받아서 '지금 장면을 저장할지' 결정한다.
@@ -482,6 +518,15 @@ function createCaptureSampler(options) {
 
     const d = compareFrames(prevProfile, profile);
     const drift = compareFrames(lastSavedProfile, profile);
+
+    // 페이드 인/아웃: 화면 내용은 그대로인데 밝기만 전체적으로 어두워지거나 밝아지는 중.
+    // 이런 프레임을 저장하면 같은 화면이 여러 번 찍히고, 어두운 종이 탓에 다음 비교도 깨진다.
+    // (다크 테마 악보는 밝기가 낮아도 고르게 유지되고 내용이 바뀌므로 여기 걸리지 않는다)
+    if (measureFadeScale(prevProfile, profile)) {
+      prevProfile = profile;
+      return { save: false, reason: "fade" };
+    }
+
     const changed = d >= opts.changeThreshold || drift >= opts.driftThreshold;
     prevProfile = profile;
 
@@ -532,6 +577,10 @@ function createCaptureSampler(options) {
 
   // 분석 종료(또는 사용자가 중지)했을 때 마지막으로 보고 있던 장면 저장 판정
   function flush(time, profile) {
+    // 마지막 장면이 페이드 아웃/인 중이면 저장하지 않는다 (저장된 깨끗한 장면을 유지)
+    if (lastSavedProfile && measureFadeScale(lastSavedProfile, profile)) {
+      return { save: false, reason: "fade" };
+    }
     if (compareFrames(lastSavedProfile, profile) >= opts.minSaveDifference) {
       save(time, profile);
       return { save: true, reason: "final" };
@@ -1320,6 +1369,16 @@ async function runMeasurePipeline(loadedImages, options) {
 
     const analysis = analyzeScorePixels(workWidth, workHeight, workRgba, detectOpts);
 
+    // 프레임 평균 밝기 (R·G·B 최댓값 기준, 7픽셀 간격 표본) — 페이드 인/아웃 프레임 판별용
+    let brightSum = 0;
+    let brightCount = 0;
+    for (let p = 0; p + 2 < workRgba.length; p += 28) {
+      const r = workRgba[p], g = workRgba[p + 1], b = workRgba[p + 2];
+      brightSum += r > g ? (r > b ? r : b) : (g > b ? g : b);
+      brightCount++;
+    }
+    const brightness = brightCount > 0 ? brightSum / brightCount : 0;
+
     frames.push({
       index: i,
       srcW,
@@ -1327,6 +1386,7 @@ async function runMeasurePipeline(loadedImages, options) {
       workWidth,
       workHeight,
       aspect: srcW / Math.max(1, srcH),
+      brightness,
       analysis
     });
 
@@ -1414,7 +1474,11 @@ async function runMeasurePipeline(loadedImages, options) {
   // 겹치는 마디는 빼고 고유 마디 순서로 이어 붙이기 (+ 깨끗한 사본 고르기)
   // - 다른 시간대의 반복 마디는 지우지 않고, 직전 프레임과의 같은 화면/스크롤 겹침만 합친다.
   const assembled = assembleMeasureSequence(frameLists, Object.assign(
-    { duplicateThreshold: MEASURE_DUPLICATE_THRESHOLD, keepAll },
+    {
+      duplicateThreshold: MEASURE_DUPLICATE_THRESHOLD,
+      keepAll,
+      frameBrightness: frames.map(f => f.brightness)
+    },
     matchPreset
   ));
 
@@ -1627,7 +1691,12 @@ const MEASURE_MATCH_DEFAULTS = {
   alignCoarseX: 4,      // 미세 격자 정렬 탐색 범위 (가로 ±4칸)
   alignCoarseY: 2,      // 세로 ±2칸
   alignPx: 3,           // 1px 해상도 미세 정렬 탐색 범위 (±3px)
-  edgeMargin: 4         // 마디 좌우 끝 잘림(마디선 위치 흔들림)을 피해 비교에서 빼는 픽셀 수
+  edgeMargin: 4,        // 마디 좌우 끝 잘림(마디선 위치 흔들림)을 피해 비교에서 빼는 픽셀 수
+  // 마디 좌우 끝의 이 폭 안에 걸린 8×8 블록은 maxBlock·ratio 산정에서 뺀다(전체 l1에는 반영).
+  // 닫는 마디선 조각이 가장자리 블록에 걸려 같은 마디인데 maxBlock 이 0.5~0.6 으로 튀던 문제
+  // (실제 Off My Face 영상 e2·cut560: local-diff 오판)를 없앤다. 안쪽의 프렛 숫자·코드·오선은
+  // 그대로 남아 2↔3, 0↔8, C↔Cadd9 같은 진짜 다른 마디는 계속 구분된다.
+  blockEdgeMargin: 10
 };
 
 // 사용자가 고를 수 있는 판정 강도 (기본: 표준 · 반복 마디 보존)
@@ -2171,7 +2240,11 @@ function analyzeScorePixels(width, height, rgba, options) {
     const overshootLimit = Math.max(3, Math.round(s * 1.05));
     const maxBarThick = Math.max(4, Math.round(s * 1.3));
     const clusterGap = Math.max(2, Math.round(s * 0.55));
-    const runTh = spanRows * 0.7;
+    // 진짜 마디선은 오선 위~아래를 거의 끊김 없이(≈100%) 지난다. 0.7 이면 민감도를 높혔을 때
+    // 세로로 쌓인 코드 프렛 숫자열(예: C 코드의 1·1·0·3)이나 박자표 2/4 가 잉크가 두꺼워지며
+    // 한 줄로 이어져 가짜 마디선이 된다(실제 Off My Face 영상 민감도 70: F133 이 54+113px 로 갈라짐).
+    // 0.9 로 올려 진짜 마디선만 남긴다.
+    const runTh = spanRows * 0.9;
 
     // 1) 잉크가 진하고 세로로 꼭 찬 '핵심 기중' 열 (끊김 없이 이어진 길이도 확인)
     const coreRuns = [];
@@ -2938,6 +3011,7 @@ function measurePixelStats(a, b, w, h, maskA, maskB, dx, dy, opts) {
   const ratioFloor = opts.ratioFloor;
   const blockMinInk = opts.blockMinInk;
   const margin = opts.edgeMargin;
+  const blockEdgeMargin = Number.isFinite(opts.blockEdgeMargin) ? opts.blockEdgeMargin : 10;
   const x0 = margin;
   const x1 = w - 1 - margin;
   const y0 = 1;
@@ -2997,6 +3071,8 @@ function measurePixelStats(a, b, w, h, maskA, maskB, dx, dy, opts) {
       sumAbs += sa;
       sumMax += sm;
       if (sm < blockMinInk) continue;
+      // 마디 좌우 끝 마디선 조각이 걸린 가장자리 블록은 국소 최대(maxBlock)에서 제외
+      if (bx < blockEdgeMargin || bxEnd > w - blockEdgeMargin) continue;
       const d = sa / sm;
       blocks++;
       sumD += d;
@@ -3116,7 +3192,8 @@ function measureCompare(canonA, canonB, options) {
     alignCoarseX: MEASURE_MATCH_DEFAULTS.alignCoarseX,
     alignCoarseY: MEASURE_MATCH_DEFAULTS.alignCoarseY,
     alignPx: MEASURE_MATCH_DEFAULTS.alignPx,
-    edgeMargin: MEASURE_MATCH_DEFAULTS.edgeMargin
+    edgeMargin: MEASURE_MATCH_DEFAULTS.edgeMargin,
+    blockEdgeMargin: MEASURE_MATCH_DEFAULTS.blockEdgeMargin
   }, options || {});
 
   const fail = (reason, extra) => Object.assign({
@@ -3526,7 +3603,7 @@ function assembleMeasureSequence(frameLists, options) {
   const matchOpts = Object.assign({}, MEASURE_MATCH_DEFAULTS);
   const MATCH_KEYS = [
     "floor", "diffTol", "widthTolerance", "l1Max", "maxBlockMax", "ratioMax", "ratioFloor",
-    "strongMax", "strongDelta", "alignCoarseX", "alignCoarseY", "alignPx", "edgeMargin", "blockMinInk"
+    "strongMax", "strongDelta", "alignCoarseX", "alignCoarseY", "alignPx", "edgeMargin", "blockMinInk", "blockEdgeMargin"
   ];
   for (let i = 0; i < MATCH_KEYS.length; i++) {
     const key = MATCH_KEYS[i];
@@ -3557,8 +3634,24 @@ function assembleMeasureSequence(frameLists, options) {
     totalFrameMeasures: 0,
     cleanerCopiesUsed: 0,
     uniqueMeasures: 0,
-    cleanedHighlightMeasures: 0
+    cleanedHighlightMeasures: 0,
+    fadeFramesSkipped: 0,
+    fadeMeasuresSkipped: 0
   };
+
+  // 페이드 인/아웃 프레임 거르기: 프레임 평균 밝기가 전체 중앙값의 fadeBrightnessRatio 배보다
+  // 어두우면 페이드 중간 프레임으로 보고 건너뛴다. 밝기가 고르게 낮은 다크 테마 악보는
+  // 중앙값도 낮아서 걸리지 않는다(frameBrightness 가 넘어올 때만 동작).
+  const frameBrightness = Array.isArray(opts.frameBrightness) ? opts.frameBrightness : null;
+  let fadeBrightnessCut = -1;
+  if (frameBrightness && opts.fadeFilter !== false) {
+    const vals = frameBrightness.filter(v => Number.isFinite(v) && v > 0).sort((a, b) => a - b);
+    if (vals.length >= 4) {
+      const median = vals[vals.length >> 1];
+      const ratio = Number.isFinite(opts.fadeBrightnessRatio) ? opts.fadeBrightnessRatio : 0.95;
+      fadeBrightnessCut = median * ratio;
+    }
+  }
 
   // 같은 (마디, 마디) 쌍은 한 번만 픽셀 비교한다 (겹침 후보 탐색에서 같은 쌍을 여러 번 묻는다)
   const cmpCache = new Map();
@@ -3668,12 +3761,22 @@ function assembleMeasureSequence(frameLists, options) {
     }
     if (relaxed > 1) return null;
     if (n >= 2 && strict < n - 1) return null;
+    // 단일 마디 조각은 '일치(level 2)'여야만 같은 화면의 일부로 본다.
+    // 비슷하지만 다른 다음 마디(한 음만 다른 반복 구간 등)가 완화 일치로 걸려
+    // 새 마디를 통째로 잃는 것을 막는다 (실제 Off My Face 크롭 shift_right에서 확인).
+    if (n === 1 && strict < 1) return null;
     return map;
   };
 
   // 스크롤 겹침: 기존 화면 tail 과 현재 프레임 head 의 최장 일치 k
-  //  - k=1, k=2: 모든 마디가 '일치'여야 한다 (적은 겹침에서 다른 마디를 지우지 않도록 엄격)
+  //  - k=1, k=2: 모든 마디가 '일치'하거나, '약한 완화' 일치여야 한다.
+  //    약한 완화 = 강한 차이(strongCount)가 0이고 전체 차이 l1 이 표준 임계 이하인 경우.
+  //    실제 영상에서 같은 마디의 마디선이 1~2px 다르게 잘리거나 서브픽셀 정렬이 어긋나면
+  //    국소 블록 maxBlock 하나만 기준을 살짝 넘어(엄격 프리셋에서는 완화 상한 0.364 vs 0.366 처럼)
+  //    level 1·0 이 되는데, 이런 '국소 경계 흔들림'을 겹침으로 인정한다. 프렛 숫자·코드가
+  //    실제로 다른 마디(2↔3, 0↔8, C↔Cadd9)는 strongCount·l1 이 커서 여기 걸리지 않는다.
   //  - k≥3: 최소 k-1개가 '일치'하고 나머지 한 마디는 '노이즈 의심(완화)'까지 허용
+  const isWeakRelaxed = cmp => cmp.strongCount === 0 && cmp.l1 <= matchOpts.l1Max;
   const findOverlap = (runList, list) => {
     const rLen = runList.length;
     const n = list.length;
@@ -3681,16 +3784,25 @@ function assembleMeasureSequence(frameLists, options) {
     for (let k = maxK; k >= 1; k--) {
       let strict = 0;
       let relaxed = 0;
+      let weakOk = true;
       let ok = true;
       for (let i = 0; i < k; i++) {
-        const lv = levelOf(runList[rLen - k + i], list[i]);
-        if (lv === 2) strict++;
-        else if (lv === 1) relaxed++;
-        else { ok = false; break; }
+        const cmp = compare(runList[rLen - k + i], list[i]);
+        if (cmp.level === 2) { strict++; continue; }
+        const weak = isWeakRelaxed(cmp);
+        if (cmp.level === 1 || (k <= 2 && weak)) {
+          relaxed++;
+          if (!weak) weakOk = false;
+          continue;
+        }
+        ok = false;
+        break;
       }
       if (!ok) continue;
-      if (k === 1) { if (strict === 1) return { k, relaxedUsed: 0 }; continue; }
-      if (k === 2) { if (strict === 2) return { k, relaxedUsed: 0 }; continue; }
+      if (k <= 2) {
+        if (weakOk) return { k, relaxedUsed: relaxed };
+        continue;
+      }
       if (strict >= k - 1 && relaxed <= 1) return { k, relaxedUsed: relaxed };
     }
     return null;
@@ -3846,11 +3958,22 @@ function assembleMeasureSequence(frameLists, options) {
   //  - 다음 프레임이 보류 프레임 자체와 이어지거나 다른 화면이면 → 실제 짧은 페이지로 확정
   let pending = null;
 
-  for (const rawList of frameLists) {
+  for (let frameIdx = 0; frameIdx < frameLists.length; frameIdx++) {
+    const rawList = frameLists[frameIdx];
     const list = Array.isArray(rawList) ? rawList : [];
     if (list.length === 0) {
       stats.emptyFrames++;
       continue;
+    }
+
+    // 페이드 인/아웃 중간 프레임은 어두워서 비교가 깨지므로 저장돼 있어도 거른다
+    if (fadeBrightnessCut > 0) {
+      const b = frameBrightness[frameIdx];
+      if (Number.isFinite(b) && b < fadeBrightnessCut) {
+        stats.fadeFramesSkipped++;
+        stats.fadeMeasuresSkipped += list.length;
+        continue;
+      }
     }
 
     if (opts.keepAll) {
@@ -4740,4 +4863,4 @@ sensitivityValue.textContent = sensitivityInput.value;
 updateSelectionBox();
 goToPage(1);
 
-console.info("Score Extractor · Created by Dongyoon Kim");
+console.info("Score Extractor v2026.12.31 · Created by Dongyoon Kim");
